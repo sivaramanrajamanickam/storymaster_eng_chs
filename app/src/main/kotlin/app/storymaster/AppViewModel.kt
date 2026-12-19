@@ -131,7 +131,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         novels = api.get<NovelList>("/v1/novels")
     }
 
-    fun setEmergency(on: Boolean) = run {
+    fun stopAi(on: Boolean) = run {
         api.send("POST", "/v1/admin/emergency", obj("on" to on))
         loadTeacher()
     }

@@ -162,7 +162,7 @@ fun TeacherScreen(vm: AppViewModel) {
                             SoftCard {
                                 Text("Emergency stop", fontWeight = FontWeight.Bold)
                                 Text("Stops every AI request immediately. Students can still read what is already made.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
-                                BigButton(if (vm.emergency) "Resume AI requests" else "STOP all AI requests") { vm.setEmergency(!vm.emergency) }
+                                BigButton(if (vm.emergency) "Resume AI requests" else "STOP all AI requests") { vm.stopAi(!vm.emergency) }
                             }
                         }
                     }
