@@ -1,0 +1,179 @@
+import { exec, many, one } from "./db.ts";
+import { downloadFile, ensureFolder, uploadFile } from "./drive.ts";
+import { downloadWithKey, genImage, genText, genTts, veoPoll, veoStart } from "./gemini.ts";
+import { type Ctx, guarded, models } from "./gateway.ts";
+import { estTokens } from "./pricing.ts";
+import { HttpError, uid } from "./util.ts";
+
+export interface StoryJson {
+  title: string;
+  summary: string;
+  paragraphs: { en: string; zh: string }[];       // zh = Mandarin reading guide for the paragraph
+  vocabulary: { word: string; pinyin: string; zh: string; meaning: string }[];
+  quiz: { q: string; options: string[]; answer: number }[];
+  panels: { caption: string; narration: string; image_prompt: string; zh_caption: string }[];
+}
+
+export const STORY_SYSTEM =
+  "You are a children's literature author and an English teacher in a Malaysian school. " +
+  "You write chapter-by-chapter novels that teach the English curriculum. Keep content safe for school, kind, and age-appropriate. " +
+  "You give a Mandarin (Simplified Chinese) reading guide for students who learn English through Chinese. Reply with JSON only.";
+
+export function storyPrompt(o: { topic: string; level: string; novelTitle: string; synopsis: string | null; n: number; previous: string | null; panels: number }): string {
+  return `Write episode ${o.n} of the novel "${o.novelTitle}".
+Curriculum topic: ${o.topic}
+Student level: ${o.level}
+${o.synopsis ? `Novel synopsis: ${o.synopsis}\n` : ""}${o.previous ? `Previous episode summary: ${o.previous}\n` : "This is the first episode.\n"}
+Return JSON with exactly these keys:
+{"title": string, "summary": string (2 sentences, English),
+ "paragraphs": [{"en": string, "zh": string}] (5-8 paragraphs of story at the student level; "zh" is a faithful Mandarin guide of that paragraph),
+ "vocabulary": [{"word": string, "pinyin": string, "zh": string, "meaning": string}] (8 key words from the story with a simple English meaning),
+ "quiz": [{"q": string, "options": [4 strings], "answer": number (0-3)}] (5 comprehension questions),
+ "panels": [{"caption": string, "narration": string (1-2 spoken sentences), "zh_caption": string, "image_prompt": string}] (exactly ${o.panels} comic panels covering the story in order; image_prompt describes the scene in a consistent friendly cartoon style, no text in the image)}`;
+}
+
+export function validateStory(raw: string, panels: number): StoryJson {
+  let d: any;
+  try { d = JSON.parse(raw); } catch { throw new HttpError(502, "Story was not valid JSON", { code: "bad_output" }); }
+  const bad = (m: string) => new HttpError(502, `Story JSON invalid: ${m}`, { code: "bad_output" });
+  if (typeof d.title !== "string" || !d.title) throw bad("title");
+  if (!Array.isArray(d.paragraphs) || d.paragraphs.length < 3 || d.paragraphs.some((p: any) => typeof p?.en !== "string" || typeof p?.zh !== "string")) throw bad("paragraphs");
+  if (!Array.isArray(d.vocabulary) || d.vocabulary.some((v: any) => typeof v?.word !== "string")) throw bad("vocabulary");
+  if (!Array.isArray(d.quiz) || d.quiz.some((q: any) => typeof q?.q !== "string" || !Array.isArray(q.options) || q.options.length < 2 || !Number.isInteger(q.answer) || q.answer < 0 || q.answer >= q.options.length)) throw bad("quiz");
+  if (!Array.isArray(d.panels) || d.panels.length < 1 || d.panels.some((p: any) => typeof p?.image_prompt !== "string" || typeof p?.narration !== "string")) throw bad("panels");
+  return {
+    title: d.title, summary: String(d.summary ?? ""),
+    paragraphs: d.paragraphs.map((p: any) => ({ en: p.en, zh: p.zh })),
+    vocabulary: d.vocabulary.map((v: any) => ({ word: v.word, pinyin: String(v.pinyin ?? ""), zh: String(v.zh ?? ""), meaning: String(v.meaning ?? "") })),
+    quiz: d.quiz.map((q: any) => ({ q: q.q, options: q.options.map(String), answer: q.answer })),
+    panels: d.panels.slice(0, Math.max(panels, 1)).map((p: any) => ({
+      caption: String(p.caption ?? ""), narration: p.narration, zh_caption: String(p.zh_caption ?? ""), image_prompt: p.image_prompt,
+    })),
+  };
+}
+
+async function episodeFolder(ctx: Ctx, episodeId: string): Promise<string> {
+  const ep = await one<{ drive_folder: string | null; novel_id: string; n: number }>(ctx.db, "SELECT drive_folder,novel_id,n FROM episodes WHERE id=?", episodeId);
+  if (!ep) throw new HttpError(404, "Episode not found");
+  if (ep.drive_folder) return ep.drive_folder;
+  const nov = await one<{ drive_folder: string | null; title: string }>(ctx.db, "SELECT drive_folder,title FROM novels WHERE id=?", ep.novel_id);
+  if (!nov) throw new HttpError(404, "Novel not found");
+  let nf = nov.drive_folder;
+  if (!nf) {
+    nf = await ensureFolder(ctx, `StoryMaster - ${nov.title}`, ctx.env.DRIVE_ROOT_FOLDER_ID);
+    await exec(ctx.db, "UPDATE novels SET drive_folder=? WHERE id=?", nf, ep.novel_id);
+  }
+  const ef = await ensureFolder(ctx, `Episode ${String(ep.n).padStart(2, "0")}`, nf);
+  await exec(ctx.db, "UPDATE episodes SET drive_folder=? WHERE id=?", ef, episodeId);
+  return ef;
+}
+
+async function saveAsset(ctx: Ctx, episodeId: string, tier: number, kind: string, ord: number, name: string, mime: string, bytes: Uint8Array, txn: string): Promise<string> {
+  const folder = await episodeFolder(ctx, episodeId);
+  const fileId = await uploadFile(ctx, name, mime, bytes, folder);
+  await exec(ctx.db,
+    `INSERT INTO assets(id,episode_id,tier,kind,ord,drive_file_id,mime,txn,created) VALUES(?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(episode_id,kind,ord) DO UPDATE SET drive_file_id=excluded.drive_file_id, mime=excluded.mime, txn=excluded.txn, created=excluded.created`,
+    uid("as"), episodeId, tier, kind, ord, fileId, mime, txn, ctx.now());
+  return fileId;
+}
+
+export async function generateStory(ctx: Ctx, episodeId: string, panels = 6) {
+  const ep = await one<{ id: string; novel_id: string; n: number }>(ctx.db, "SELECT id,novel_id,n FROM episodes WHERE id=?", episodeId);
+  if (!ep) throw new HttpError(404, "Episode not found");
+  const nov = await one<{ title: string; topic: string; level: string; synopsis: string | null }>(ctx.db, "SELECT title,topic,level,synopsis FROM novels WHERE id=?", ep.novel_id);
+  if (!nov) throw new HttpError(404, "Novel not found");
+  const prev = await one<{ story_json: string | null }>(ctx.db, "SELECT story_json FROM episodes WHERE novel_id=? AND n=?", ep.novel_id, ep.n - 1);
+  let previous: string | null = null;
+  try { previous = prev?.story_json ? (JSON.parse(prev.story_json) as StoryJson).summary : null; } catch { /* ignore */ }
+  const prompt = storyPrompt({ topic: nov.topic, level: nov.level, novelTitle: nov.title, synopsis: nov.synopsis, n: ep.n, previous, panels });
+  const MAX_OUT = 6000;
+  const { text, txn, costMicro } = await guarded(ctx,
+    { model: models(ctx.env).text, project: "story", requestKey: `story:${episodeId}`, estimate: { inTok: estTokens(STORY_SYSTEM + prompt), outTok: MAX_OUT } },
+    async () => {
+      const r = await genText(ctx, models(ctx.env).text, STORY_SYSTEM, prompt, MAX_OUT, true);
+      return { result: r, usage: { inTok: r.inTok, outTok: r.outTok } };
+    }).then((g) => ({ text: g.result, txn: g.txn, costMicro: g.costMicro }));
+  const story = validateStory(text.text, panels); // invalid output is rejected; the call is already billed in the ledger
+  await exec(ctx.db, "UPDATE episodes SET story_json=?, title=?, status='draft' WHERE id=?", JSON.stringify(story), story.title, episodeId);
+  await saveAsset(ctx, episodeId, 1, "story", 0, "story.json", "application/json", new TextEncoder().encode(JSON.stringify(story, null, 2)), txn);
+  return { story, txn, cost_rm: costMicro / 1e6 };
+}
+
+async function loadStory(ctx: Ctx, episodeId: string): Promise<StoryJson> {
+  const r = await one<{ story_json: string | null }>(ctx.db, "SELECT story_json FROM episodes WHERE id=?", episodeId);
+  if (!r?.story_json) throw new HttpError(409, "Generate the story first");
+  return JSON.parse(r.story_json) as StoryJson;
+}
+
+export const COMIC_STYLE = "Friendly colourful cartoon comic panel for school students, clean lines, consistent characters, no text or letters in the image. ";
+
+export async function generateComicPanel(ctx: Ctx, episodeId: string, ord: number) {
+  const story = await loadStory(ctx, episodeId);
+  const panel = story.panels[ord];
+  if (!panel) throw new HttpError(404, "No such panel");
+  const prompt = COMIC_STYLE + panel.image_prompt;
+  const g = await guarded(ctx,
+    { model: models(ctx.env).image, project: "comic", requestKey: `comic:${episodeId}:${ord}`, estimate: { items: 1 } },
+    async () => ({ result: await genImage(ctx, models(ctx.env).image, prompt), usage: { items: 1 } }));
+  const ext = g.result.mime.includes("jpeg") ? "jpg" : "png";
+  await saveAsset(ctx, episodeId, 2, "image", ord, `panel-${ord + 1}.${ext}`, g.result.mime, g.result.bytes, g.txn);
+  return { ord, txn: g.txn, cost_rm: g.costMicro / 1e6 };
+}
+
+export async function generateVoicePanel(ctx: Ctx, episodeId: string, ord: number, voice = "Kore") {
+  const story = await loadStory(ctx, episodeId);
+  const panel = story.panels[ord];
+  if (!panel) throw new HttpError(404, "No such panel");
+  const text = panel.narration;
+  const g = await guarded(ctx,
+    { model: models(ctx.env).tts, project: "voice", requestKey: `voice:${episodeId}:${ord}`, estimate: { inTok: estTokens(text), outTok: Math.ceil(text.length / 14) * 25 + 100 } },
+    async () => {
+      const r = await genTts(ctx, models(ctx.env).tts, text, voice);
+      return { result: r, usage: { inTok: r.inTok, outTok: r.outTok } };
+    });
+  await saveAsset(ctx, episodeId, 3, "audio", ord, `panel-${ord + 1}.wav`, "audio/wav", g.result.wav, g.txn);
+  return { ord, txn: g.txn, seconds: g.result.seconds, cost_rm: g.costMicro / 1e6 };
+}
+
+/** Optional AI video (Veo). Needs the video switch ON and the teacher to confirm the exact cost. */
+export async function startVideo(ctx: Ctx, episodeId: string, ord: number, seconds: number, approvedCostRm: number, settings: { usd_myr: number }) {
+  const story = await loadStory(ctx, episodeId);
+  const panel = story.panels[ord];
+  if (!panel) throw new HttpError(404, "No such panel");
+  if (!(seconds >= 2 && seconds <= 8)) throw new HttpError(400, "Video length must be 2-8 seconds");
+  const m = models(ctx.env).video;
+  const price = await one<{ usd_per_second: number }>(ctx.db, "SELECT usd_per_second FROM pricing WHERE model=?", m);
+  if (!price) throw new HttpError(422, `No pricing configured for model "${m}".`, { code: "unknown_pricing" });
+  const quoteRm = Math.ceil(price.usd_per_second * seconds * settings.usd_myr * 100) / 100;
+  if (!(approvedCostRm >= quoteRm)) {
+    throw new HttpError(409, `Explicit approval needed: this video costs about RM${quoteRm.toFixed(2)}. Resend with approved_cost_rm >= ${quoteRm.toFixed(2)}.`, { code: "approval_required", quote_rm: quoteRm });
+  }
+  const prompt = COMIC_STYLE.replace("comic panel", "animated scene") + panel.image_prompt;
+  const g = await guarded(ctx,
+    { model: m, project: "animation", requestKey: `video:${episodeId}:${ord}`, estimate: { seconds } },
+    async () => ({ result: await veoStart(ctx, m, prompt, seconds), usage: { seconds } }));
+  const id = uid("vo");
+  await exec(ctx.db, "INSERT INTO video_ops(id,episode_id,ord,op_name,txn,seconds,done) VALUES(?,?,?,?,?,?,0)", id, episodeId, ord, g.result, g.txn, seconds);
+  return { op_id: id, txn: g.txn, cost_rm: g.costMicro / 1e6 };
+}
+
+export async function pollVideo(ctx: Ctx, opId: string) {
+  const op = await one<{ id: string; episode_id: string; ord: number; op_name: string; txn: string; done: number }>(ctx.db, "SELECT * FROM video_ops WHERE id=?", opId);
+  if (!op) throw new HttpError(404, "Video job not found");
+  if (op.done) return { done: true };
+  const r = await veoPoll(ctx, op.op_name);
+  if (!r.done) return { done: false };
+  await exec(ctx.db, "UPDATE video_ops SET done=1 WHERE id=?", opId);
+  if (r.error) return { done: true, error: r.error };
+  const bytes = await downloadWithKey(ctx, r.uri!);
+  await saveAsset(ctx, op.episode_id, 4, "video", op.ord, `scene-${op.ord + 1}.mp4`, "video/mp4", bytes, op.txn);
+  return { done: true };
+}
+
+export async function listAssets(ctx: Ctx, episodeId: string, maxTier: number) {
+  return many<{ id: string; tier: number; kind: string; ord: number; mime: string }>(ctx.db,
+    "SELECT id,tier,kind,ord,mime FROM assets WHERE episode_id=? AND tier<=? AND kind<>'story' ORDER BY tier,kind,ord", episodeId, maxTier);
+}
+
+export { downloadFile };

@@ -1,0 +1,14 @@
+name = "storymaster-gateway"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+# Create the database once:  npx wrangler d1 create storymaster
+# then paste the database_id it prints below, and run:  npm run db:init
+[[d1_databases]]
+binding = "DB"
+database_name = "storymaster"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Secrets (never commit these): npx wrangler secret put <NAME>
+#   ADMIN_TOKEN, SESSION_SECRET, GEMINI_API_KEY,
+#   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN, DRIVE_ROOT_FOLDER_ID (optional)
