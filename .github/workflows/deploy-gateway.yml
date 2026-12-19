@@ -1,0 +1,25 @@
+name: Deploy gateway to Cloudflare (free)
+
+# Manual: Actions > "Deploy gateway to Cloudflare" > Run workflow.
+# Needs two repository secrets: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (see gateway/README.md).
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - working-directory: gateway
+        run: npm install --no-audit --no-fund && npm test
+      - name: Create the database if it does not exist, apply schema, deploy
+        working-directory: gateway
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ADMIN_TOKEN: ${{ secrets.STORYMASTER_ADMIN_PASSWORD }}
+          SESSION_SECRET: ${{ secrets.STORYMASTER_SESSION_SECRET }}
+        run: bash scripts/deploy.sh

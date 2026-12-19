@@ -62,11 +62,26 @@ data class Budget(
     @SerialName("today_rm") val todayRm: Double,
     @SerialName("consumed_pct") val consumedPct: Double,
 )
-@Serializable data class ClassRow(val id: String, val code: String, val name: String, @SerialName("tier_lock") val tierLock: Int, val points: Int, val tier: Int, @SerialName("tier_name") val tierName: String)
+@Serializable data class ClassRow(val id: String, val code: String, val name: String, @SerialName("tier_lock") val tierLock: Int, val points: Int, val tier: Int, @SerialName("tier_name") val tierName: String, val form: Int = 0)
 @Serializable data class ClassList(val classes: List<ClassRow>)
 @Serializable data class StudentRow(val id: String, val name: String, val points: Int)
 @Serializable data class Roster(val students: List<StudentRow>, val points: Int)
-@Serializable data class NovelRow(val id: String, val title: String, val topic: String, val level: String)
+@Serializable data class NovelRow(
+    val id: String, val title: String, val topic: String, val level: String, val form: Int = 0,
+    @SerialName("class_minutes") val classMinutes: Int = 40, @SerialName("material_minutes") val materialMinutes: Int = 15,
+)
+@Serializable data class IdResp(val id: String, val n: Int = 0)
+@Serializable data class StoryGen(val story: Story, @SerialName("cost_rm") val costRm: Double = 0.0)
+@Serializable data class KeyRow(val name: String, val configured: Boolean, val source: String, val hint: String = "")
+@Serializable data class KeysResp(val keys: List<KeyRow>)
+@Serializable data class DeviceStart(@SerialName("device_code") val deviceCode: String, @SerialName("user_code") val userCode: String, @SerialName("verification_url") val verificationUrl: String, val interval: Int = 5)
+@Serializable data class PollResp(val status: String)
+@Serializable data class RefRow(val id: String, val title: String, val chars: Int = 0)
+@Serializable data class RefList(val references: List<RefRow>)
+@Serializable data class SpendSettings(
+    @SerialName("monthly_cap_rm") val monthlyCapRm: Double, @SerialName("daily_cap_rm") val dailyCapRm: Double,
+    @SerialName("per_request_cap_rm") val perRequestCapRm: Double, @SerialName("video_enabled") val videoEnabled: Boolean = false,
+)
 @Serializable data class EpisodeRow(val id: String, @SerialName("novel_id") val novelId: String, val n: Int, val title: String, val status: String)
 @Serializable data class NovelList(val novels: List<NovelRow>, val episodes: List<EpisodeRow>)
 @Serializable data class ApiError(val error: String = "Something went wrong", val code: String? = null)

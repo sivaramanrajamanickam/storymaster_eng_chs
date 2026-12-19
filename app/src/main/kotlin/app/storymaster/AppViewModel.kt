@@ -13,6 +13,8 @@ sealed class Screen {
     data object Home : Screen()
     data object Episode : Screen()
     data object Teacher : Screen()
+    data object Lesson : Screen()
+    data object Settings : Screen()
 }
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -134,8 +136,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         loadTeacher()
     }
 
-    fun createClass(name: String) = run {
-        val r = api.raw("POST", "/v1/classes", obj("name" to name))
+    fun createClass(name: String, form: Int) = run {
+        val r = api.raw("POST", "/v1/classes", obj("name" to name, "form" to form))
         message = "Class created. Join code: " + Regex("\"code\":\"(\\w+)\"").find(r)?.groupValues?.get(1)
         loadTeacher()
     }
@@ -151,6 +153,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         classes = api.get<ClassList>("/v1/classes").classes
     }
 
+    fun setClassForm(c: ClassRow, form: Int) = run(showBusy = false) {
+        api.send("PUT", "/v1/classes/${c.id}", obj("form" to form))
+        classes = api.get<ClassList>("/v1/classes").classes
+    }
+
     fun setTierLock(c: ClassRow, tier: Int) = run(showBusy = false) {
         api.send("PUT", "/v1/classes/${c.id}", obj("tier_lock" to tier))
         classes = api.get<ClassList>("/v1/classes").classes
@@ -159,5 +166,134 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun approve(id: String, approved: Boolean) = run(showBusy = false) {
         api.send("POST", "/v1/episodes/$id/approve", obj("approved" to approved))
         novels = api.get<NovelList>("/v1/novels")
+    }
+
+    // ---- teacher: create a lesson (topic, form, durations, references) and generate it ----
+    var lessonProgress by mutableStateOf<String?>(null)
+    var lessonEpisodeId by mutableStateOf<String?>(null)
+    var lessonNovelId by mutableStateOf<String?>(null)
+    var lessonRefs by mutableStateOf<List<RefRow>>(emptyList())
+    private val lessonDone = mutableSetOf<String>()
+    var lessonFinished by mutableStateOf(false)
+
+    fun resetLesson() { lessonProgress = null; lessonEpisodeId = null; lessonNovelId = null; lessonRefs = emptyList(); lessonDone.clear(); lessonFinished = false }
+
+    fun removeReference(novelId: String, refId: String) = run(showBusy = false) {
+        api.send("POST", "/v1/references/$refId/delete")
+        lessonRefs = api.get<RefList>("/v1/novels/$novelId/references").references
+    }
+
+    fun loadRefs(novelId: String) = run(showBusy = false) { lessonRefs = api.get<RefList>("/v1/novels/$novelId/references").references }
+
+    /** Creates the novel (if new) and the episode, then generates story, comic pictures and voices. Safe to press again after an error. */
+    fun generateLesson(
+        existingNovelId: String?, title: String, topic: String, form: Int, classMinutes: Int, materialMinutes: Int,
+        withComic: Boolean, withVoice: Boolean, refs: List<Pair<String, String>> = emptyList(),
+    ) {
+        viewModelScope.launch {
+            busy = true; lessonFinished = false
+            try {
+                var novelId = lessonNovelId ?: existingNovelId
+                if (novelId == null) {
+                    lessonProgress = "Creating novel…"
+                    novelId = api.post<IdResp>("/v1/novels", obj("title" to title, "topic" to topic, "form" to form,
+                        "class_minutes" to classMinutes, "material_minutes" to materialMinutes)).id
+                    lessonNovelId = novelId
+                } else if (lessonNovelId == null) {
+                    lessonNovelId = novelId
+                    api.send("PUT", "/v1/novels/$novelId", obj("topic" to topic, "form" to form, "class_minutes" to classMinutes, "material_minutes" to materialMinutes))
+                }
+                val nid = novelId!!
+                if ("refs" !in lessonDone) {
+                    refs.forEachIndexed { i, r ->
+                        lessonProgress = "Adding reference ${i + 1} of ${refs.size}…"
+                        api.send("POST", "/v1/novels/$nid/references", obj("title" to r.first, "text" to r.second))
+                    }
+                    lessonDone.add("refs")
+                }
+                var epId = lessonEpisodeId
+                if (epId == null) {
+                    lessonProgress = "Creating episode…"
+                    epId = api.post<IdResp>("/v1/novels/$nid/episodes").id
+                    lessonEpisodeId = epId
+                }
+                var panels = 0
+                if ("story" !in lessonDone) {
+                    lessonProgress = "Writing the story with English and Mandarin guide… (about a minute)"
+                    panels = api.post<StoryGen>("/v1/episodes/$epId/story").story.panels.size
+                    lessonDone.add("story"); lessonDone.add("panels:$panels")
+                } else {
+                    panels = lessonDone.firstOrNull { it.startsWith("panels:") }?.substringAfter(":")?.toIntOrNull() ?: 0
+                }
+                if (withComic) for (i in 0 until panels) {
+                    if ("comic:$i" in lessonDone) continue
+                    lessonProgress = "Drawing comic picture ${i + 1} of $panels…"
+                    api.send("POST", "/v1/episodes/$epId/comic/$i"); lessonDone.add("comic:$i")
+                }
+                if (withVoice) for (i in 0 until panels) {
+                    if ("voice:$i" in lessonDone) continue
+                    lessonProgress = "Recording voice ${i + 1} of $panels…"
+                    api.send("POST", "/v1/episodes/$epId/voice/$i"); lessonDone.add("voice:$i")
+                }
+                lessonProgress = "Done! Preview it, then publish to students."
+                lessonFinished = true
+                loadTeacher()
+            } catch (e: ApiException) {
+                message = e.message
+                lessonProgress = "Stopped: ${e.message}. Press the button again to continue where it stopped."
+            } catch (e: Exception) {
+                message = "Something went wrong. Press the button again to continue."
+            } finally { busy = false }
+        }
+    }
+
+    fun publishLesson() {
+        val id = lessonEpisodeId ?: return
+        run { api.send("POST", "/v1/episodes/$id/approve", obj("approved" to true)); message = "Published to students"; resetLesson(); screen = Screen.Teacher; loadTeacher() }
+    }
+
+    // ---- teacher: keys, Drive, spending rules ----
+    var keys by mutableStateOf<List<KeyRow>>(emptyList())
+    var spend by mutableStateOf<SpendSettings?>(null)
+    var device by mutableStateOf<DeviceStart?>(null)
+    var driveConnected by mutableStateOf(false)
+
+    fun loadSettings() = run(showBusy = keys.isEmpty()) {
+        keys = api.get<KeysResp>("/v1/admin/keys").keys
+        spend = api.get<SpendSettings>("/v1/admin/settings")
+    }
+
+    fun saveKey(name: String, value: String) = run {
+        keys = api.json.decodeFromString<KeysResp>(api.raw("PUT", "/v1/admin/keys", obj("name" to name, "value" to value))).keys
+        message = "Saved"
+    }
+
+    fun clearKey(name: String) = run {
+        keys = api.json.decodeFromString<KeysResp>(api.raw("POST", "/v1/admin/keys/clear", obj("name" to name))).keys
+    }
+
+    fun connectDrive() = run {
+        val d = api.post<DeviceStart>("/v1/admin/drive/start")
+        device = d; driveConnected = false
+        // Poll in the background until the teacher approves on google.com/device (up to ~10 minutes).
+        viewModelScope.launch {
+            var tries = 0
+            while (device?.deviceCode == d.deviceCode && tries < 120 && !driveConnected) {
+                kotlinx.coroutines.delay(maxOf(d.interval, 3) * 1000L); tries++
+                try {
+                    if (api.post<PollResp>("/v1/admin/drive/poll", obj("device_code" to d.deviceCode)).status == "connected") {
+                        driveConnected = true; device = null; message = "Google Drive connected ✓"
+                        keys = api.get<KeysResp>("/v1/admin/keys").keys
+                    }
+                } catch (e: ApiException) { message = e.message; device = null }
+            }
+        }
+    }
+
+    fun saveSpend(monthly: Double, daily: Double, perRequest: Double, video: Boolean) = run {
+        spend = api.json.decodeFromString<SpendSettings>(api.raw("PUT", "/v1/admin/settings", obj(
+            "monthly_cap_rm" to monthly, "daily_cap_rm" to daily, "per_request_cap_rm" to perRequest, "video_enabled" to video)))
+        message = "Spending rules saved"
+        loadTeacher()
     }
 }

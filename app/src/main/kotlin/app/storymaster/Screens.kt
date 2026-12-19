@@ -128,13 +128,23 @@ fun TeacherScreen(vm: AppViewModel) {
     var tab by remember { mutableIntStateOf(0) }
     val ctx = LocalContext.current
     Column(Modifier.fillMaxSize()) {
-        Header("Teacher", "AI Command Centre") { TextButton(onClick = { vm.signOut() }) { Text("Sign out", color = Color.White) } }
+        Header("Teacher", "AI Command Centre") {
+            TextButton(onClick = { vm.loadSettings(); vm.screen = Screen.Settings }) { Text("⚙ Settings", color = Color.White) }
+            TextButton(onClick = { vm.signOut() }) { Text("Sign out", color = Color.White) }
+        }
         Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("💰 Budget", "🏫 Classes", "📚 Episodes").forEachIndexed { i, t -> Pill(t, selected = tab == i) { tab = i } }
         }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             when (tab) {
                 0 -> {
+                    item {
+                        SoftCard {
+                            Text("✨ Create a lesson", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                            Text("Choose the topic, form, class length and material length. The story, comic and voices are made for you.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
+                            BigButton("New lesson") { vm.resetLesson(); vm.screen = Screen.Lesson }
+                        }
+                    }
                     val b = vm.budget
                     if (b != null) {
                         item {
@@ -169,7 +179,11 @@ fun TeacherScreen(vm: AppViewModel) {
                     items(vm.classes, key = { it.id }) { c ->
                         SoftCard(onClick = { vm.openRoster(c) }) {
                             Text(c.name, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                            Text("Join code ${c.code} · ${c.points} points · Tier ${c.tier} ${c.tierName}", color = Muted, fontSize = 13.sp)
+                            Text("Form ${if (c.form == 0) "any" else c.form.toString()} · Join code ${c.code} · ${c.points} points · Tier ${c.tier} ${c.tierName}", color = Muted, fontSize = 13.sp)
+                            Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Form:", fontSize = 13.sp)
+                                (1..5).forEach { f -> Pill("$f", selected = c.form == f) { vm.setClassForm(c, f) } }
+                            }
                             Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("Highest tier allowed:", fontSize = 13.sp)
                                 (1..4).forEach { t -> Pill("$t", selected = c.tierLock == t) { vm.setTierLock(c, t) } }
@@ -217,9 +231,13 @@ fun TeacherScreen(vm: AppViewModel) {
 @Composable
 private fun NewClassCard(vm: AppViewModel) {
     var name by remember { mutableStateOf("") }
+    var form by remember { mutableIntStateOf(1) }
     SoftCard {
         Text("New class", fontWeight = FontWeight.Bold)
+        Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            (1..5).forEach { f -> Pill("F$f", selected = form == f) { form = f } }
+        }
         OutlinedTextField(name, { name = it.take(60) }, label = { Text("Class name, e.g. 1 Bestari") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
-        BigButton("Create class", enabled = name.isNotBlank()) { vm.createClass(name.trim()); name = "" }
+        BigButton("Create class", enabled = name.isNotBlank()) { vm.createClass(name.trim(), form); name = "" }
     }
 }
