@@ -18,7 +18,7 @@ export function allowanceMinutes(points: number, override: number | null, s: Pic
   return Math.max(s.min_minutes, Math.min(s.max_minutes, m));
 }
 
-export const POINTS = { attendance: 2, read: 5, quizPerCorrect: 2 };
+export const POINTS = { attendance: 2, read: 5, quizPerCorrect: 2, predict: 2, discuss: 3, vote: 1, write: 5 };
 
 export async function classPoints(db: DB, classId: string): Promise<number> {
   const r = await one<{ v: number }>(db, "SELECT COALESCE(SUM(points),0) v FROM behaviour WHERE class_id=?", classId);
@@ -33,7 +33,7 @@ export async function studentPoints(db: DB, studentId: string): Promise<number> 
 export async function award(db: DB, classId: string, studentId: string, kind: string, points: number, ref: string, now: number): Promise<boolean> {
   const { day } = mytParts(now);
   // "read" and "quiz" are once per episode ever; the unique index covers (student, kind, ref, day), so check explicitly.
-  if (kind === "read" || kind === "quiz") {
+  if (kind === "read" || kind === "quiz" || kind.startsWith("lit_")) {
     const prior = await one(db, "SELECT 1 x FROM behaviour WHERE student_id=? AND kind=? AND ref=?", studentId, kind, ref);
     if (prior) return false;
   }

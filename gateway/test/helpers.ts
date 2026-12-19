@@ -21,22 +21,30 @@ export const env: Env = {
   GEMINI_API_KEY: "gk", GOOGLE_CLIENT_ID: "cid", GOOGLE_CLIENT_SECRET: "cs", GOOGLE_REFRESH_TOKEN: "rt",
 };
 
-export interface FakeNet { calls: string[]; fetch: typeof fetch; drive: Map<string, { mime: string; bytes: Uint8Array }>; failGemini: boolean }
+export interface FakeNet { calls: string[]; bodies: string[]; fetch: typeof fetch; drive: Map<string, { mime: string; bytes: Uint8Array }>; failGemini: boolean }
 
 const STORY = {
   title: "The Lost Kite", summary: "Mei finds a kite. She learns to share.",
   paragraphs: [1, 2, 3, 4, 5].map((i) => ({ en: `Paragraph ${i} about a kite.`, zh: `第${i}段` })),
   vocabulary: [{ word: "kite", pinyin: "fēngzheng", zh: "风筝", meaning: "a toy that flies" }],
   quiz: [{ q: "What did Mei find?", options: ["A kite", "A cat"], answer: 0 }, { q: "Who shares?", options: ["Mei", "Nobody"], answer: 0 }],
+  literature: {
+    predict: { question: "What will Mei do next?" },
+    motivations: [{ character: "Mei", question: "Why did Mei share her kite?" }, { character: "Ali", question: "Why was Ali sad?" }],
+    endings: [{ title: "Share", text: "Mei shares." }, { title: "Keep", text: "Mei keeps it." }, { title: "Swap", text: "They swap." }],
+    writing_prompt: "Write about a time you shared.",
+  },
+  bible_update: { characters: [{ name: "Mei", traits: "kind, curious" }], places: ["the park"], facts: ["Mei owns a red kite"] },
   panels: [1, 2, 3].map((i) => ({ caption: `c${i}`, narration: `Narration ${i}.`, zh_caption: `图${i}`, image_prompt: `scene ${i}` })),
 };
 
 export function fakeNet(): FakeNet {
-  const net: FakeNet = { calls: [], drive: new Map(), failGemini: false, fetch: undefined as unknown as typeof fetch };
+  const net: FakeNet = { calls: [], bodies: [], drive: new Map(), failGemini: false, fetch: undefined as unknown as typeof fetch };
   let n = 0;
   net.fetch = (async (input: any, init?: any) => {
     const url = String(input);
     net.calls.push(url);
+    if (url.includes(":generateContent") && !url.includes("-image:") && !url.includes("-tts:")) net.bodies.push(String(init?.body ?? ""));
     const J = (d: unknown, status = 200) => new Response(JSON.stringify(d), { status, headers: { "content-type": "application/json" } });
     if (url.startsWith("https://oauth2.googleapis.com/token")) return J({ access_token: "at", expires_in: 3600 });
     if (url.includes("generativelanguage.googleapis.com")) {

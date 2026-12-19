@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS view_log (
 
 CREATE TABLE IF NOT EXISTS novels (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, topic TEXT NOT NULL, level TEXT NOT NULL,
-  synopsis TEXT, drive_folder TEXT, created INTEGER NOT NULL
+  synopsis TEXT, drive_folder TEXT, bible TEXT, created INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS episodes (
   id TEXT PRIMARY KEY, novel_id TEXT NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL,
@@ -77,3 +77,12 @@ CREATE TABLE IF NOT EXISTS video_ops (
   id TEXT PRIMARY KEY, episode_id TEXT NOT NULL, ord INTEGER NOT NULL,
   op_name TEXT NOT NULL, txn TEXT NOT NULL, seconds INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0
 );
+
+-- StoryVerse Literature Mode: student responses (predictions, discussion, ending votes, writing)
+CREATE TABLE IF NOT EXISTS responses (
+  id TEXT PRIMARY KEY, episode_id TEXT NOT NULL, class_id TEXT NOT NULL, student_id TEXT NOT NULL,
+  kind TEXT NOT NULL,                    -- predict | discuss | vote | write
+  key TEXT NOT NULL DEFAULT '',          -- discuss: motivation index; vote: always 'vote'
+  text TEXT NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS responses_once ON responses(episode_id, student_id, kind, key);

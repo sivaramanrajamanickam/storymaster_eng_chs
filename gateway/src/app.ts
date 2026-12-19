@@ -148,6 +148,66 @@ async function route(req: Request, ctx: Ctx): Promise<Response> {
     return json({ gained, score, total, status: await studentStatus(db, sess.sid!, settings, now) });
   }
 
+  // ---- StoryVerse Literature Mode: predict, discuss, vote, write ----
+  if (m === "POST" && path === "/v1/responses") {
+    if (sess.role !== "student") throw new HttpError(403, "Student only");
+    const b = await body(req);
+    const epId = str(b.episode_id, "episode_id", 60);
+    const ep = await one<{ story_json: string | null; status: string }>(db, "SELECT story_json,status FROM episodes WHERE id=?", epId);
+    if (!ep?.story_json || ep.status !== "approved") throw new HttpError(404, "Episode not found");
+    const lit = (JSON.parse(ep.story_json) as StoryJson).literature;
+    const kind = String(b.kind);
+    let key = ""; let text = typeof b.text === "string" ? b.text.trim() : "";
+    if (kind === "predict") {
+      if (text.length < 3 || text.length > 400) throw new HttpError(400, "Write 3 to 400 characters");
+    } else if (kind === "discuss") {
+      const i = Number(b.key);
+      if (!Number.isInteger(i) || !lit?.motivations?.[i]) throw new HttpError(400, "Unknown question");
+      if (text.length < 3 || text.length > 400) throw new HttpError(400, "Write 3 to 400 characters");
+      key = String(i);
+    } else if (kind === "vote") {
+      const i = Number(b.choice);
+      if (!Number.isInteger(i) || !lit?.endings?.[i]) throw new HttpError(400, "Unknown ending");
+      key = "vote"; text = String(i);
+    } else if (kind === "write") {
+      if (text.length < 20 || text.length > 1500) throw new HttpError(400, "Write 20 to 1500 characters");
+    } else throw new HttpError(400, "Unknown activity");
+    await exec(db,
+      `INSERT INTO responses(id,episode_id,class_id,student_id,kind,key,text,created) VALUES(?,?,?,?,?,?,?,?)
+       ON CONFLICT(episode_id,student_id,kind,key) DO UPDATE SET text=excluded.text, created=excluded.created`,
+      uid("rs"), epId, sess.cid, sess.sid, kind, key, text, now);
+    const pts = POINTS[kind as "predict" | "discuss" | "vote" | "write"];
+    const gained = (await award(db, sess.cid!, sess.sid!, "lit_" + kind, pts, `${epId}:${key}`, now)) ? pts : 0;
+    return json({ gained, status: await studentStatus(db, sess.sid!, settings, now) });
+  }
+  if (m === "GET" && (mm = path.match(/^\/v1\/episodes\/([\w-]+)\/activity$/))) {
+    const epId = mm[1];
+    const isT = sess.role === "teacher";
+    const mine = isT ? [] : await many<{ id: string; kind: string; key: string; text: string }>(db,
+      "SELECT id,kind,key,text FROM responses WHERE episode_id=? AND student_id=?", epId, sess.sid);
+    const voted = isT || mine.some((r) => r.kind === "vote");
+    const tally = voted ? await many<{ choice: string; c: number }>(db,
+      `SELECT text AS choice, COUNT(*) c FROM responses WHERE episode_id=? AND kind='vote' ${isT ? "" : "AND class_id=?"} GROUP BY text`,
+      ...(isT ? [epId] : [epId, sess.cid])) : [];
+    // Classmates' discussion is shown only for questions you have answered yourself, first names only, teacher can hide posts.
+    const answeredKeys = new Set(mine.filter((r) => r.kind === "discuss").map((r) => r.key));
+    const posts = (await many<{ id: string; key: string; text: string; name: string; hidden: number }>(db,
+      `SELECT r.id, r.key, r.text, r.hidden, s.name FROM responses r JOIN students s ON s.id=r.student_id
+       WHERE r.episode_id=? AND r.kind='discuss' ${isT ? "" : "AND r.hidden=0 AND r.class_id=? AND r.student_id<>?"} ORDER BY r.created DESC LIMIT 60`,
+      ...(isT ? [epId] : [epId, sess.cid, sess.sid])))
+      .filter((r) => isT || answeredKeys.has(r.key))
+      .map((r) => ({ id: r.id, key: r.key, text: r.text, name: isT ? r.name : r.name.split(/\s+/)[0], hidden: r.hidden === 1 }));
+    const writing = isT ? await many(db,
+      `SELECT r.id, r.text, r.kind, s.name FROM responses r JOIN students s ON s.id=r.student_id WHERE r.episode_id=? AND r.kind IN ('write','predict') ORDER BY r.created DESC LIMIT 100`, epId) : [];
+    return json({ mine: mine.map((r) => ({ kind: r.kind, key: r.key, text: r.text })), tally, posts, writing });
+  }
+  if (m === "POST" && (mm = path.match(/^\/v1\/responses\/([\w-]+)\/hide$/))) {
+    teacher();
+    const b = await body(req).catch(() => ({ hidden: true }));
+    await exec(db, "UPDATE responses SET hidden=? WHERE id=?", b.hidden === false ? 0 : 1, mm[1]);
+    return json({ ok: true });
+  }
+
   // ---- teacher: classes ----
   if (m === "POST" && path === "/v1/classes") {
     teacher();

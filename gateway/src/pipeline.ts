@@ -12,6 +12,27 @@ export interface StoryJson {
   vocabulary: { word: string; pinyin: string; zh: string; meaning: string }[];
   quiz: { q: string; options: string[]; answer: number }[];
   panels: { caption: string; narration: string; image_prompt: string; zh_caption: string }[];
+  literature: Literature;
+}
+
+/** StoryVerse Literature Mode activities for the episode (text only: no AI cost per student). */
+export interface Literature {
+  predict: { question: string };
+  motivations: { character: string; question: string }[];
+  endings: { title: string; text: string }[];
+  writing_prompt: string;
+}
+
+/** The shared story world that carries across episodes so the novel stays consistent. */
+export interface Bible { characters: { name: string; traits: string }[]; places: string[]; facts: string[] }
+export const EMPTY_BIBLE: Bible = { characters: [], places: [], facts: [] };
+
+export function mergeBible(old: Bible, upd: Partial<Bible> | undefined): Bible {
+  const chars = new Map(old.characters.map((c) => [c.name.toLowerCase(), c]));
+  for (const c of upd?.characters ?? []) if (c?.name) chars.set(String(c.name).toLowerCase(), { name: String(c.name).slice(0, 40), traits: String(c.traits ?? "").slice(0, 200) });
+  const places = [...new Set([...old.places, ...(upd?.places ?? []).map((x) => String(x).slice(0, 80))])].slice(-30);
+  const facts = [...old.facts, ...(upd?.facts ?? []).map((x) => String(x).slice(0, 200))].slice(-40);
+  return { characters: [...chars.values()].slice(-20), places, facts };
 }
 
 export const STORY_SYSTEM =
@@ -19,20 +40,29 @@ export const STORY_SYSTEM =
   "You write chapter-by-chapter novels that teach the English curriculum. Keep content safe for school, kind, and age-appropriate. " +
   "You give a Mandarin (Simplified Chinese) reading guide for students who learn English through Chinese. Reply with JSON only.";
 
-export function storyPrompt(o: { topic: string; level: string; novelTitle: string; synopsis: string | null; n: number; previous: string | null; panels: number }): string {
+export function storyPrompt(o: { topic: string; level: string; novelTitle: string; synopsis: string | null; n: number; previous: string | null; panels: number; bible?: Bible; chosenEnding?: string | null }): string {
+  const b = o.bible;
+  const world = b && (b.characters.length || b.facts.length)
+    ? `Story world so far (keep consistent): characters ${b.characters.map((c) => `${c.name} (${c.traits})`).join("; ")}; places ${b.places.join(", ")}; facts ${b.facts.join(" | ")}.\n`
+    : "";
   return `Write episode ${o.n} of the novel "${o.novelTitle}".
 Curriculum topic: ${o.topic}
 Student level: ${o.level}
-${o.synopsis ? `Novel synopsis: ${o.synopsis}\n` : ""}${o.previous ? `Previous episode summary: ${o.previous}\n` : "This is the first episode.\n"}
+${o.synopsis ? `Novel synopsis: ${o.synopsis}\n` : ""}${o.previous ? `Previous episode summary: ${o.previous}\n` : "This is the first episode.\n"}${o.chosenEnding ? `The students voted for this ending to the previous episode, so continue from it: ${o.chosenEnding}\n` : ""}${world}
 Return JSON with exactly these keys:
 {"title": string, "summary": string (2 sentences, English),
  "paragraphs": [{"en": string, "zh": string}] (5-8 paragraphs of story at the student level; "zh" is a faithful Mandarin guide of that paragraph),
  "vocabulary": [{"word": string, "pinyin": string, "zh": string, "meaning": string}] (8 key words from the story with a simple English meaning),
  "quiz": [{"q": string, "options": [4 strings], "answer": number (0-3)}] (5 comprehension questions),
- "panels": [{"caption": string, "narration": string (1-2 spoken sentences), "zh_caption": string, "image_prompt": string}] (exactly ${o.panels} comic panels covering the story in order; image_prompt describes the scene in a consistent friendly cartoon style, no text in the image)}`;
+ "panels": [{"caption": string, "narration": string (1-2 spoken sentences), "zh_caption": string, "image_prompt": string}] (exactly ${o.panels} comic panels covering the story in order; image_prompt describes the scene in a consistent friendly cartoon style, no text in the image),
+ "literature": {"predict": {"question": string (what do you think happens next?)},
+   "motivations": [{"character": string, "question": string (why did this character act that way?)}] (2 items),
+   "endings": [{"title": string, "text": string (2 sentences)}] (exactly 3 different alternative endings for this episode),
+   "writing_prompt": string (a short writing task of 3-5 sentences at the student level)},
+ "bible_update": {"characters": [{"name": string, "traits": string}], "places": [string], "facts": [string]} (new or changed story-world facts from this episode, brief)}`;
 }
 
-export function validateStory(raw: string, panels: number): StoryJson {
+export function validateStory(raw: string, panels: number): { story: StoryJson; bibleUpdate: Partial<Bible> } {
   let d: any;
   try { d = JSON.parse(raw); } catch { throw new HttpError(502, "Story was not valid JSON", { code: "bad_output" }); }
   const bad = (m: string) => new HttpError(502, `Story JSON invalid: ${m}`, { code: "bad_output" });
@@ -41,7 +71,16 @@ export function validateStory(raw: string, panels: number): StoryJson {
   if (!Array.isArray(d.vocabulary) || d.vocabulary.some((v: any) => typeof v?.word !== "string")) throw bad("vocabulary");
   if (!Array.isArray(d.quiz) || d.quiz.some((q: any) => typeof q?.q !== "string" || !Array.isArray(q.options) || q.options.length < 2 || !Number.isInteger(q.answer) || q.answer < 0 || q.answer >= q.options.length)) throw bad("quiz");
   if (!Array.isArray(d.panels) || d.panels.length < 1 || d.panels.some((p: any) => typeof p?.image_prompt !== "string" || typeof p?.narration !== "string")) throw bad("panels");
-  return {
+  const lit = d.literature ?? {};
+  const endings = Array.isArray(lit.endings) ? lit.endings.filter((e: any) => typeof e?.text === "string").slice(0, 4) : [];
+  const literature: Literature = {
+    predict: { question: String(lit.predict?.question ?? "What do you think happens next?") },
+    motivations: (Array.isArray(lit.motivations) ? lit.motivations : []).filter((m: any) => typeof m?.question === "string").slice(0, 4)
+      .map((m: any) => ({ character: String(m.character ?? ""), question: m.question })),
+    endings: endings.map((e: any) => ({ title: String(e.title ?? ""), text: e.text })),
+    writing_prompt: String(lit.writing_prompt ?? "Write 3 sentences about what you would do in this story."),
+  };
+  const story: StoryJson = {
     title: d.title, summary: String(d.summary ?? ""),
     paragraphs: d.paragraphs.map((p: any) => ({ en: p.en, zh: p.zh })),
     vocabulary: d.vocabulary.map((v: any) => ({ word: v.word, pinyin: String(v.pinyin ?? ""), zh: String(v.zh ?? ""), meaning: String(v.meaning ?? "") })),
@@ -49,7 +88,9 @@ export function validateStory(raw: string, panels: number): StoryJson {
     panels: d.panels.slice(0, Math.max(panels, 1)).map((p: any) => ({
       caption: String(p.caption ?? ""), narration: p.narration, zh_caption: String(p.zh_caption ?? ""), image_prompt: p.image_prompt,
     })),
+    literature,
   };
+  return { story, bibleUpdate: (d.bible_update ?? {}) as Partial<Bible> };
 }
 
 async function episodeFolder(ctx: Ctx, episodeId: string): Promise<string> {
@@ -86,7 +127,11 @@ export async function generateStory(ctx: Ctx, episodeId: string, panels = 6) {
   const prev = await one<{ story_json: string | null }>(ctx.db, "SELECT story_json FROM episodes WHERE novel_id=? AND n=?", ep.novel_id, ep.n - 1);
   let previous: string | null = null;
   try { previous = prev?.story_json ? (JSON.parse(prev.story_json) as StoryJson).summary : null; } catch { /* ignore */ }
-  const prompt = storyPrompt({ topic: nov.topic, level: nov.level, novelTitle: nov.title, synopsis: nov.synopsis, n: ep.n, previous, panels });
+  const novRow = await one<{ bible: string | null }>(ctx.db, "SELECT bible FROM novels WHERE id=?", ep.novel_id);
+  let bible: Bible = EMPTY_BIBLE;
+  try { if (novRow?.bible) bible = JSON.parse(novRow.bible) as Bible; } catch { /* start fresh */ }
+  const chosenEnding = await topEnding(ctx, ep.novel_id, ep.n - 1);
+  const prompt = storyPrompt({ topic: nov.topic, level: nov.level, novelTitle: nov.title, synopsis: nov.synopsis, n: ep.n, previous, panels, bible, chosenEnding });
   const MAX_OUT = 6000;
   const { text, txn, costMicro } = await guarded(ctx,
     { model: models(ctx.env).text, project: "story", requestKey: `story:${episodeId}`, estimate: { inTok: estTokens(STORY_SYSTEM + prompt), outTok: MAX_OUT } },
@@ -94,10 +139,25 @@ export async function generateStory(ctx: Ctx, episodeId: string, panels = 6) {
       const r = await genText(ctx, models(ctx.env).text, STORY_SYSTEM, prompt, MAX_OUT, true);
       return { result: r, usage: { inTok: r.inTok, outTok: r.outTok } };
     }).then((g) => ({ text: g.result, txn: g.txn, costMicro: g.costMicro }));
-  const story = validateStory(text.text, panels); // invalid output is rejected; the call is already billed in the ledger
+  const { story, bibleUpdate } = validateStory(text.text, panels); // invalid output is rejected; the call is already billed in the ledger
   await exec(ctx.db, "UPDATE episodes SET story_json=?, title=?, status='draft' WHERE id=?", JSON.stringify(story), story.title, episodeId);
+  await exec(ctx.db, "UPDATE novels SET bible=? WHERE id=?", JSON.stringify(mergeBible(bible, bibleUpdate)), ep.novel_id);
   await saveAsset(ctx, episodeId, 1, "story", 0, "story.json", "application/json", new TextEncoder().encode(JSON.stringify(story, null, 2)), txn);
   return { story, txn, cost_rm: costMicro / 1e6 };
+}
+
+/** The ending the students voted for most in the previous episode (all classes together), or null. */
+export async function topEnding(ctx: Ctx, novelId: string, n: number): Promise<string | null> {
+  if (n < 1) return null;
+  const prev = await one<{ id: string; story_json: string | null }>(ctx.db, "SELECT id,story_json FROM episodes WHERE novel_id=? AND n=?", novelId, n);
+  if (!prev?.story_json) return null;
+  let endings: Literature["endings"] = [];
+  try { endings = (JSON.parse(prev.story_json) as StoryJson).literature?.endings ?? []; } catch { return null; }
+  if (!endings.length) return null;
+  const rows = await many<{ text: string; c: number }>(ctx.db, "SELECT text, COUNT(*) c FROM responses WHERE episode_id=? AND kind='vote' AND hidden=0 GROUP BY text ORDER BY c DESC, text ASC LIMIT 1", prev.id);
+  if (!rows.length) return null; // nobody voted: let the author continue freely
+  const e = endings[Number(rows[0].text)];
+  return e ? `${e.title}: ${e.text}` : null;
 }
 
 async function loadStory(ctx: Ctx, episodeId: string): Promise<StoryJson> {

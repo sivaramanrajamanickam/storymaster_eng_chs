@@ -168,3 +168,71 @@ test("unknown settings and bad pricing are rejected", async () => {
   assert.equal((await s.call("PUT", "/v1/admin/settings", s.t, { monthly_cap_rm: "100" })).status, 400);
   assert.equal((await s.call("PUT", "/v1/admin/pricing", s.t, { model: "nope" })).status, 404);
 });
+
+test("Literature Mode: predict, discuss, vote, write; points once; class tally; classmates' posts gated", async () => {
+  const s = await setup();
+  const nv = (await s.call("POST", "/v1/novels", s.t, { title: "Mei and the Kite", topic: "Sharing", level: "Form 1" })).data;
+  const ep = (await s.call("POST", `/v1/novels/${nv.id}/episodes`, s.t)).data;
+  await s.call("POST", `/v1/episodes/${ep.id}/story`, s.t, {});
+  const view = (await s.call("GET", `/v1/episodes/${ep.id}`, s.t)).data;
+  assert.equal(view.story.literature.endings.length, 3);
+  assert.equal("bible_update" in view.story, false, "story world notes never reach the app");
+  // not visible to students until approved
+  const cls = (await s.call("POST", "/v1/classes", s.t, { name: "C" })).data;
+  const mei = (await s.call("POST", "/v1/join", undefined, { code: cls.code, name: "Mei Ling" })).data;
+  const ali = (await s.call("POST", "/v1/join", undefined, { code: cls.code, name: "Ali" })).data;
+  assert.equal((await s.call("POST", "/v1/responses", mei.token, { episode_id: ep.id, kind: "predict", text: "She shares" })).status, 404);
+  await s.call("POST", `/v1/episodes/${ep.id}/approve`, s.t, {});
+  const post = (b: any, tok = mei.token) => s.call("POST", "/v1/responses", tok, { episode_id: ep.id, ...b });
+
+  let r = await post({ kind: "predict", text: "She will share her kite." });
+  assert.equal(r.data.gained, 2);
+  assert.equal((await post({ kind: "predict", text: "Changed my mind, she keeps it." })).data.gained, 0, "points once");
+  assert.equal((await post({ kind: "predict", text: "x" })).status, 400);
+  assert.equal((await post({ kind: "discuss", key: 0, text: "Because she is kind." })).data.gained, 3);
+  assert.equal((await post({ kind: "discuss", key: 9, text: "Because" })).status, 400);
+  assert.equal((await post({ kind: "vote", choice: 5 })).status, 400);
+  assert.equal((await post({ kind: "vote", choice: 1 })).data.gained, 1);
+  assert.equal((await post({ kind: "write", text: "short" })).status, 400);
+  assert.equal((await post({ kind: "write", text: "Once I shared my lunch with a friend at school." })).data.gained, 5);
+  assert.equal((await post({ kind: "cheat", text: "hello" })).status, 400);
+
+  // Ali has not voted or discussed yet: sees no tally and no classmate posts
+  let act = (await s.call("GET", `/v1/episodes/${ep.id}/activity`, ali.token)).data;
+  assert.deepEqual(act.tally, []); assert.deepEqual(act.posts, []);
+  await post({ kind: "discuss", key: 0, text: "She wants friends." }, ali.token);
+  await post({ kind: "vote", choice: 1 }, ali.token);
+  act = (await s.call("GET", `/v1/episodes/${ep.id}/activity`, ali.token)).data;
+  assert.deepEqual(act.tally, [{ choice: "1", c: 2 }]);
+  assert.equal(act.posts.length, 1); assert.equal(act.posts[0].name, "Mei", "first name only");
+  assert.equal(act.mine.length, 3);
+
+  // teacher can hide a post; it disappears for students
+  const tact = (await s.call("GET", `/v1/episodes/${ep.id}/activity`, s.t)).data;
+  assert.equal(tact.posts.length, 2); assert.equal(tact.writing.length, 2);
+  const meiPost = tact.posts.find((p: any) => p.name === "Mei Ling");
+  await s.call("POST", `/v1/responses/${meiPost.id}/hide`, s.t, {});
+  act = (await s.call("GET", `/v1/episodes/${ep.id}/activity`, ali.token)).data;
+  assert.equal(act.posts.length, 0, "hidden post no longer shown to classmates");
+  assert.equal((await s.call("POST", "/v1/responses/x/hide", mei.token, {})).status, 403);
+});
+
+test("StoryVerse world: the next episode continues from the class-voted ending and the story bible", async () => {
+  const s = await setup();
+  const nv = (await s.call("POST", "/v1/novels", s.t, { title: "Mei and the Kite", topic: "Sharing", level: "Form 1" })).data;
+  const e1 = (await s.call("POST", `/v1/novels/${nv.id}/episodes`, s.t)).data;
+  await s.call("POST", `/v1/episodes/${e1.id}/story`, s.t, {});
+  await s.call("POST", `/v1/episodes/${e1.id}/approve`, s.t, {});
+  const cls = (await s.call("POST", "/v1/classes", s.t, { name: "C" })).data;
+  for (const [name, choice] of [["A", 2], ["B", 2], ["C", 0]] as const) {
+    const j = (await s.call("POST", "/v1/join", undefined, { code: cls.code, name })).data;
+    await s.call("POST", "/v1/responses", j.token, { episode_id: e1.id, kind: "vote", choice });
+  }
+  const e2 = (await s.call("POST", `/v1/novels/${nv.id}/episodes`, s.t)).data;
+  const before = s.net.bodies.length;
+  assert.equal((await s.call("POST", `/v1/episodes/${e2.id}/story`, s.t, {})).status, 200);
+  const prompt = s.net.bodies[before];
+  assert.ok(prompt.includes("Swap: They swap."), "winning ending (index 2) is in the next prompt");
+  assert.ok(prompt.includes("Mei (kind, curious)") && prompt.includes("Mei owns a red kite"), "story world carried over");
+  assert.ok(prompt.includes("Previous episode summary"));
+});
