@@ -205,7 +205,7 @@ test("Literature Mode: predict, discuss, vote, write; points once; class tally; 
   act = (await s.call("GET", `/v1/episodes/${ep.id}/activity`, ali.token)).data;
   assert.deepEqual(act.tally, [{ choice: "1", c: 2 }]);
   assert.equal(act.posts.length, 1); assert.equal(act.posts[0].name, "Mei", "first name only");
-  assert.equal(act.mine.length, 3);
+  assert.equal(act.mine.length, 2);
 
   // teacher can hide a post; it disappears for students
   const tact = (await s.call("GET", `/v1/episodes/${ep.id}/activity`, s.t)).data;
@@ -235,4 +235,92 @@ test("StoryVerse world: the next episode continues from the class-voted ending a
   assert.ok(prompt.includes("Swap: They swap."), "winning ending (index 2) is in the next prompt");
   assert.ok(prompt.includes("Mei (kind, curious)") && prompt.includes("Mei owns a red kite"), "story world carried over");
   assert.ok(prompt.includes("Previous episode summary"));
+});
+
+test("teacher sets topic, form, class and material length; references reach the prompt; library follows class form", async () => {
+  const s = await setup();
+  const bad = (b: any) => s.call("POST", "/v1/novels", s.t, { title: "T", topic: "x", ...b });
+  assert.equal((await bad({ form: 6 })).status, 400);
+  assert.equal((await bad({ form: 2, class_minutes: 40, material_minutes: 50 })).status, 400, "material longer than class");
+  assert.equal((await bad({ form: 2, class_minutes: 5 })).status, 400);
+  const nv = (await s.call("POST", "/v1/novels", s.t, { title: "Sea Tales", topic: "Environment and caring", form: 3, class_minutes: 60, material_minutes: 20 })).data;
+  assert.equal((await s.call("POST", `/v1/novels/${nv.id}/references`, s.t, { title: "x", text: "too short" })).status, 400);
+  const ref = (await s.call("POST", `/v1/novels/${nv.id}/references`, s.t, { title: "Poem: The Sea", text: "The sea is wide and deep. ".repeat(10) })).data;
+  assert.equal((await s.call("GET", `/v1/novels/${nv.id}/references`, s.t)).data.references.length, 1);
+  const ep = (await s.call("POST", `/v1/novels/${nv.id}/episodes`, s.t)).data;
+  const before = s.net.bodies.length;
+  assert.equal((await s.call("POST", `/v1/episodes/${ep.id}/story`, s.t, {})).status, 200);
+  const prompt = s.net.bodies[before];
+  assert.ok(prompt.includes("Form 3 (CEFR B1)"), "form becomes the CEFR level");
+  assert.ok(prompt.includes("about 800 words") && prompt.includes("20 minutes inside a 60-minute lesson"));
+  assert.ok(prompt.includes("Poem: The Sea") && prompt.includes("The sea is wide"), "reference material is in the prompt");
+  assert.ok(prompt.includes("exactly 6 comic panels"), "20 minute material = 6 panels");
+  await s.call("POST", `/v1/episodes/${ep.id}/approve`, s.t, {});
+  await s.call("POST", `/v1/references/${ref.id}/delete`, s.t, {});
+  assert.equal((await s.call("GET", `/v1/novels/${nv.id}/references`, s.t)).data.references.length, 0);
+
+  const f3 = (await s.call("POST", "/v1/classes", s.t, { name: "3 A", form: 3 })).data;
+  const f1 = (await s.call("POST", "/v1/classes", s.t, { name: "1 A", form: 1 })).data;
+  const any = (await s.call("POST", "/v1/classes", s.t, { name: "Club" })).data;
+  const lib = async (code: string) => {
+    const j = (await s.call("POST", "/v1/join", undefined, { code, name: "Kid" })).data;
+    return (await s.call("GET", "/v1/library", j.token)).data.episodes.length;
+  };
+  assert.equal(await lib(f3.code), 1); assert.equal(await lib(f1.code), 0); assert.equal(await lib(any.code), 1);
+  assert.equal((await s.call("PUT", `/v1/classes/${f1.id}`, s.t, { form: 3 })).status, 200);
+  assert.equal(await lib(f1.code), 1);
+  assert.equal((await s.call("PUT", `/v1/novels/${nv.id}`, s.t, { form: 5, material_minutes: 10 })).status, 200);
+});
+
+test("API keys are entered on the phone: tested, stored encrypted, used by the gateway", async () => {
+  const s = await setup();
+  assert.equal((await s.call("PUT", "/v1/admin/keys", s.t, { name: "GEMINI_API_KEY", value: "bad-key" })).status, 400);
+  assert.equal((await s.call("PUT", "/v1/admin/keys", s.t, { name: "NOPE", value: "abc" })).status, 400);
+  const r = await s.call("PUT", "/v1/admin/keys", s.t, { name: "GEMINI_API_KEY", value: "phone-key-1234" });
+  assert.equal(r.status, 200);
+  const g = r.data.keys.find((k: any) => k.name === "GEMINI_API_KEY");
+  assert.deepEqual([g.source, g.hint], ["phone", "…1234"]);
+  const raw = await s.db.prepare("SELECT value FROM secrets WHERE name='GEMINI_API_KEY'").first<{ value: string }>();
+  assert.ok(raw && !raw.value.includes("phone-key"), "stored encrypted, not in plain text");
+  const nv = (await s.call("POST", "/v1/novels", s.t, { title: "T", topic: "x", form: 1 })).data;
+  const ep = (await s.call("POST", `/v1/novels/${nv.id}/episodes`, s.t)).data;
+  s.net.keys.length = 0;
+  assert.equal((await s.call("POST", `/v1/episodes/${ep.id}/story`, s.t, {})).status, 200);
+  assert.ok(s.net.keys.length > 0 && s.net.keys.filter((k) => k !== "phone-key-1234").length === 0, "phone key is used instead of the server key");
+  // removing it falls back to the server key
+  await s.call("POST", "/v1/admin/keys/clear", s.t, { name: "GEMINI_API_KEY" });
+  s.net.keys.length = 0;
+  await s.call("POST", `/v1/episodes/${ep.id}/story`, s.t, {});
+  assert.equal(s.net.keys.filter((k) => k !== "gk").length, 0);
+  assert.equal((await s.call("GET", "/v1/admin/keys", s.t)).data.keys.find((k: any) => k.name === "GEMINI_API_KEY").source, "server");
+  assert.equal((await s.call("GET", "/v1/admin/keys")).status, 401);
+});
+
+test("connect Google Drive from the phone with the device code sign-in", async () => {
+  const s = await setup();
+  const st = await s.call("POST", "/v1/admin/drive/start", s.t, {});
+  assert.equal(st.data.user_code, "ABCD-EFGH");
+  assert.equal((await s.call("POST", "/v1/admin/drive/poll", s.t, { device_code: st.data.device_code })).data.status, "pending");
+  s.net.deviceApproved = true;
+  assert.equal((await s.call("POST", "/v1/admin/drive/poll", s.t, { device_code: st.data.device_code })).data.status, "connected");
+  const k = (await s.call("GET", "/v1/admin/keys", s.t)).data.keys.find((x: any) => x.name === "GOOGLE_REFRESH_TOKEN");
+  assert.equal(k.source, "phone");
+});
+
+test("voice files are valid WAV and pictures reach Drive intact (base64 passthrough)", async () => {
+  const s = await setup();
+  const nv = (await s.call("POST", "/v1/novels", s.t, { title: "T", topic: "x", form: 1 })).data;
+  const ep = (await s.call("POST", `/v1/novels/${nv.id}/episodes`, s.t)).data;
+  await s.call("POST", `/v1/episodes/${ep.id}/story`, s.t, {});
+  await s.call("POST", `/v1/episodes/${ep.id}/voice/0`, s.t);
+  await s.call("POST", `/v1/episodes/${ep.id}/comic/0`, s.t);
+  const files = [...s.net.drive.values()];
+  const wav = files.find((f) => new TextDecoder("latin1").decode(f.bytes.slice(0, 4)) === "RIFF")!;
+  assert.equal(wav.bytes.length, 54 + 48000);
+  const v = new DataView(wav.bytes.buffer, wav.bytes.byteOffset, wav.bytes.byteLength);
+  assert.equal(v.getUint32(4, true), wav.bytes.length - 8, "RIFF size");
+  assert.equal(new TextDecoder().decode(wav.bytes.slice(46, 50)), "data");
+  assert.equal(v.getUint32(50, true), 48000, "data size");
+  assert.equal(v.getUint32(34, true), 24000, "sample rate");
+  assert.ok(files.some((f) => new TextDecoder().decode(f.bytes) === "PNGDATA"));
 });

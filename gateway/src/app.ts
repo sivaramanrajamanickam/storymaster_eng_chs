@@ -4,7 +4,10 @@ import { exec, many, one } from "./db.ts";
 import { downloadFile } from "./drive.ts";
 import { type Ctx } from "./gateway.ts";
 import { expireStale, getSettings, recent, setSettings, summary } from "./ledger.ts";
-import { generateComicPanel, generateStory, generateVoicePanel, listAssets, pollVideo, startVideo, type StoryJson } from "./pipeline.ts";
+import { generateComicPanel, generateStory, generateVoicePanel, levelLabel, listAssets, pollVideo, startVideo, type StoryJson } from "./pipeline.ts";
+import { driveDevicePoll, driveDeviceStart } from "./drive.ts";
+import { testGeminiKey } from "./gemini.ts";
+import { clearSecret, parseSecretName, putSecret, secretStatus } from "./secrets.ts";
 import { allPrices, seedPricing } from "./pricing.ts";
 import { dashboardHtml } from "./dashboard.ts";
 import { HttpError, json, uid } from "./util.ts";
@@ -86,9 +89,12 @@ async function route(req: Request, ctx: Ctx): Promise<Response> {
     return json(await studentStatus(db, sess.sid!, settings, now));
   }
   if (m === "GET" && path === "/v1/library") {
+    let form = 0;
+    if (sess.role === "student") form = (await one<{ form: number }>(db, "SELECT form FROM classes WHERE id=?", sess.cid))?.form ?? 0;
     const eps = await many(db,
-      `SELECT e.id, e.n, e.title, n.id AS novel_id, n.title AS novel, n.topic, n.level
-       FROM episodes e JOIN novels n ON n.id=e.novel_id WHERE e.status='approved' ORDER BY n.created DESC, e.n`);
+      `SELECT e.id, e.n, e.title, n.id AS novel_id, n.title AS novel, n.topic, n.level, n.form
+       FROM episodes e JOIN novels n ON n.id=e.novel_id
+       WHERE e.status='approved' AND (?=0 OR n.form=0 OR n.form=?) ORDER BY n.created DESC, e.n`, form, form);
     return json({ episodes: eps });
   }
   let mm: RegExpMatchArray | null;
@@ -213,7 +219,9 @@ async function route(req: Request, ctx: Ctx): Promise<Response> {
     teacher();
     const b = await body(req);
     const id = uid("cl"); const code = code6();
-    await exec(db, "INSERT INTO classes(id,code,name) VALUES(?,?,?)", id, code, str(b.name, "name", 60));
+    const form = b.form === undefined ? 0 : Number(b.form);
+    if (!Number.isInteger(form) || form < 0 || form > 5) throw new HttpError(400, "form must be 1-5");
+    await exec(db, "INSERT INTO classes(id,code,name,form) VALUES(?,?,?,?)", id, code, str(b.name, "name", 60), form);
     return json({ id, code }, 201);
   }
   if (m === "GET" && path === "/v1/classes") {
@@ -233,8 +241,14 @@ async function route(req: Request, ctx: Ctx): Promise<Response> {
   if (m === "PUT" && (mm = path.match(/^\/v1\/classes\/([\w-]+)$/))) {
     teacher();
     const b = await body(req);
-    if (!Number.isInteger(b.tier_lock) || b.tier_lock < 1 || b.tier_lock > 4) throw new HttpError(400, "tier_lock must be 1-4");
-    await exec(db, "UPDATE classes SET tier_lock=? WHERE id=?", b.tier_lock, mm[1]);
+    if (b.tier_lock !== undefined) {
+      if (!Number.isInteger(b.tier_lock) || b.tier_lock < 1 || b.tier_lock > 4) throw new HttpError(400, "tier_lock must be 1-4");
+      await exec(db, "UPDATE classes SET tier_lock=? WHERE id=?", b.tier_lock, mm[1]);
+    }
+    if (b.form !== undefined) {
+      if (!Number.isInteger(b.form) || b.form < 0 || b.form > 5) throw new HttpError(400, "form must be 0-5");
+      await exec(db, "UPDATE classes SET form=? WHERE id=?", b.form, mm[1]);
+    }
     return json({ ok: true });
   }
   if (m === "POST" && path === "/v1/points") {
@@ -260,10 +274,54 @@ async function route(req: Request, ctx: Ctx): Promise<Response> {
   if (m === "POST" && path === "/v1/novels") {
     teacher();
     const b = await body(req);
+    const form = b.form === undefined ? 0 : Number(b.form);
+    const classMin = b.class_minutes === undefined ? 40 : Number(b.class_minutes);
+    const matMin = b.material_minutes === undefined ? 15 : Number(b.material_minutes);
+    if (!Number.isInteger(form) || form < 0 || form > 5) throw new HttpError(400, "Form must be 1 to 5");
+    if (!Number.isInteger(classMin) || classMin < 10 || classMin > 180) throw new HttpError(400, "Class length must be 10 to 180 minutes");
+    if (!Number.isInteger(matMin) || matMin < 5 || matMin > 60) throw new HttpError(400, "Material length must be 5 to 60 minutes");
+    if (matMin > classMin) throw new HttpError(400, "The material cannot be longer than the class");
     const id = uid("nv");
-    await exec(db, "INSERT INTO novels(id,title,topic,level,synopsis,created) VALUES(?,?,?,?,?,?)",
-      id, str(b.title, "title", 120), str(b.topic, "topic", 300), str(b.level ?? "Form 1 (CEFR A2)", "level", 80), typeof b.synopsis === "string" ? b.synopsis.slice(0, 1000) : null, now);
+    await exec(db, "INSERT INTO novels(id,title,topic,level,synopsis,form,class_minutes,material_minutes,created) VALUES(?,?,?,?,?,?,?,?,?)",
+      id, str(b.title, "title", 120), str(b.topic, "topic", 300), typeof b.level === "string" && b.level ? b.level.slice(0, 80) : levelLabel(form),
+      typeof b.synopsis === "string" ? b.synopsis.slice(0, 1000) : null, form, classMin, matMin, now);
     return json({ id }, 201);
+  }
+  if (m === "PUT" && (mm = path.match(/^\/v1\/novels\/([\w-]+)$/))) {
+    teacher();
+    const b = await body(req);
+    const cur = await one<{ form: number; class_minutes: number; material_minutes: number; topic: string; title: string }>(db, "SELECT * FROM novels WHERE id=?", mm[1]);
+    if (!cur) throw new HttpError(404, "Novel not found");
+    const form = b.form === undefined ? cur.form : Number(b.form);
+    const classMin = b.class_minutes === undefined ? cur.class_minutes : Number(b.class_minutes);
+    const matMin = b.material_minutes === undefined ? cur.material_minutes : Number(b.material_minutes);
+    if (!Number.isInteger(form) || form < 0 || form > 5) throw new HttpError(400, "Form must be 1 to 5");
+    if (!Number.isInteger(classMin) || classMin < 10 || classMin > 180) throw new HttpError(400, "Class length must be 10 to 180 minutes");
+    if (!Number.isInteger(matMin) || matMin < 5 || matMin > 60 || matMin > classMin) throw new HttpError(400, "Material length must be 5 to 60 minutes and fit the class");
+    await exec(db, "UPDATE novels SET topic=?, form=?, class_minutes=?, material_minutes=?, level=? WHERE id=?",
+      typeof b.topic === "string" && b.topic.trim() ? b.topic.trim().slice(0, 300) : cur.topic, form, classMin, matMin, levelLabel(form), mm[1]);
+    return json({ ok: true });
+  }
+  if (m === "POST" && (mm = path.match(/^\/v1\/novels\/([\w-]+)\/references$/))) {
+    teacher();
+    const b = await body(req);
+    if (!(await one(db, "SELECT 1 x FROM novels WHERE id=?", mm[1]))) throw new HttpError(404, "Novel not found");
+    const text = typeof b.text === "string" ? b.text.trim() : "";
+    if (text.length < 50) throw new HttpError(400, "Paste or open at least a few sentences of reference text");
+    const count = await one<{ n: number }>(db, "SELECT COUNT(*) n FROM refs WHERE novel_id=?", mm[1]);
+    if ((count?.n ?? 0) >= 10) throw new HttpError(400, "Up to 10 reference items per novel. Remove one first.");
+    const id = uid("rf");
+    await exec(db, "INSERT INTO refs(id,novel_id,title,text,created) VALUES(?,?,?,?,?)", id, mm[1], str(b.title ?? "Reference", "title", 120), text.slice(0, 60000), now);
+    return json({ id }, 201);
+  }
+  if (m === "GET" && (mm = path.match(/^\/v1\/novels\/([\w-]+)\/references$/))) {
+    teacher();
+    return json({ references: await many(db, "SELECT id,title,LENGTH(text) AS chars FROM refs WHERE novel_id=? ORDER BY created", mm[1]) });
+  }
+  if ((m === "DELETE" || m === "POST") && (mm = path.match(/^\/v1\/references\/([\w-]+)(?:\/delete)?$/))) {
+    teacher();
+    await exec(db, "DELETE FROM refs WHERE id=?", mm[1]);
+    return json({ ok: true });
   }
   if (m === "GET" && path === "/v1/novels") {
     teacher();
@@ -284,7 +342,8 @@ async function route(req: Request, ctx: Ctx): Promise<Response> {
   if (m === "POST" && (mm = path.match(/^\/v1\/episodes\/([\w-]+)\/story$/))) {
     teacher(); await expireStale(db, now);
     const b = req.headers.get("content-length") === "0" ? {} : await body(req).catch(() => ({}));
-    return json(await generateStory(ctx, mm[1], Math.min(Math.max(Number((b as any).panels) || 6, 3), 10)));
+    const pn = Number((b as any).panels);
+    return json(await generateStory(ctx, mm[1], pn >= 3 && pn <= 10 ? pn : undefined));
   }
   if (m === "POST" && (mm = path.match(/^\/v1\/episodes\/([\w-]+)\/approve$/))) {
     teacher();
@@ -306,6 +365,31 @@ async function route(req: Request, ctx: Ctx): Promise<Response> {
   if (m === "GET" && (mm = path.match(/^\/v1\/video\/([\w-]+)$/))) {
     teacher();
     return json(await pollVideo(ctx, mm[1]));
+  }
+
+  // ---- teacher: keys entered on the phone ----
+  if (m === "GET" && path === "/v1/admin/keys") { teacher(); return json({ keys: await secretStatus(ctx) }); }
+  if (m === "PUT" && path === "/v1/admin/keys") {
+    teacher();
+    const b = await body(req);
+    const name = parseSecretName(b.name);
+    const value = typeof b.value === "string" ? b.value.trim() : "";
+    if (value.length < 3 || value.length > 4000) throw new HttpError(400, "That value looks empty or too long");
+    if (name === "GEMINI_API_KEY" && !(await testGeminiKey(ctx, value))) {
+      throw new HttpError(400, "Gemini did not accept this key. Check you copied all of it.", { code: "bad_key" });
+    }
+    await putSecret(db, ctx.env.SESSION_SECRET, name, value, now);
+    return json({ ok: true, keys: await secretStatus(ctx) });
+  }
+  if (m === "POST" && path === "/v1/admin/keys/clear") {
+    teacher();
+    await clearSecret(db, parseSecretName((await body(req)).name));
+    return json({ ok: true, keys: await secretStatus(ctx) });
+  }
+  if (m === "POST" && path === "/v1/admin/drive/start") { teacher(); return json(await driveDeviceStart(ctx)); }
+  if (m === "POST" && path === "/v1/admin/drive/poll") {
+    teacher();
+    return json({ status: await driveDevicePoll(ctx, str((await body(req)).device_code, "device_code", 400)) });
   }
 
   // ---- teacher: AI Command Centre ----

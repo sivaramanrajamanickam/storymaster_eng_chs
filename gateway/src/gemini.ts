@@ -1,12 +1,25 @@
 import { type Ctx } from "./gateway.ts";
-import { HttpError, b64decode } from "./util.ts";
+import { getSecret } from "./secrets.ts";
+import { HttpError, b64encode } from "./util.ts";
 
 const BASE = "https://generativelanguage.googleapis.com/v1beta";
+
+async function key(ctx: Ctx): Promise<string> {
+  const k = await getSecret(ctx, "GEMINI_API_KEY");
+  if (!k) throw new HttpError(503, "No Gemini API key yet. Add it in Teacher > Settings.", { code: "no_key" });
+  return k;
+}
+
+/** Cheap, free call used to check a pasted key before saving it. */
+export async function testGeminiKey(ctx: Ctx, apiKey: string): Promise<boolean> {
+  const res = await ctx.fetch(`${BASE}/models?pageSize=1`, { headers: { "x-goog-api-key": apiKey } });
+  return res.ok;
+}
 
 async function call(ctx: Ctx, path: string, body?: unknown): Promise<any> {
   const res = await ctx.fetch(`${BASE}/${path}`, {
     method: body === undefined ? "GET" : "POST",
-    headers: { "content-type": "application/json", "x-goog-api-key": ctx.env.GEMINI_API_KEY },
+    headers: { "content-type": "application/json", "x-goog-api-key": await key(ctx) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await res.text();
@@ -29,7 +42,8 @@ export async function genText(ctx: Ctx, model: string, system: string, prompt: s
   return { text, inTok: u.promptTokenCount ?? 0, outTok: (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0) };
 }
 
-export async function genImage(ctx: Ctx, model: string, prompt: string): Promise<{ bytes: Uint8Array; mime: string }> {
+/** Pictures and voices stay base64 all the way to Drive: decoding megabytes in JS would exceed the free CPU limit. */
+export async function genImage(ctx: Ctx, model: string, prompt: string): Promise<{ b64: string; mime: string }> {
   const d = await call(ctx, `models/${model}:generateContent`, {
     contents: [{ role: "user", parts: [{ text: prompt }] }],
     generationConfig: { responseModalities: ["IMAGE"] },
@@ -38,23 +52,32 @@ export async function genImage(ctx: Ctx, model: string, prompt: string): Promise
   const img = parts.find((p: any) => p.inlineData?.data || p.inline_data?.data);
   const inl = img?.inlineData ?? img?.inline_data;
   if (!inl?.data) throw new HttpError(502, "Gemini returned no image (possibly blocked by safety filters)", { code: "empty" });
-  return { bytes: b64decode(inl.data), mime: inl.mimeType ?? inl.mime_type ?? "image/png" };
+  return { b64: inl.data as string, mime: inl.mimeType ?? inl.mime_type ?? "image/png" };
 }
 
-/** Gemini TTS returns raw 24 kHz mono 16-bit PCM; wrap it as a WAV file players understand. */
-export function pcmToWav(pcm: Uint8Array, rate = 24000): Uint8Array {
-  const wav = new Uint8Array(44 + pcm.length);
-  const v = new DataView(wav.buffer);
-  const w = (o: number, s: string) => { for (let i = 0; i < s.length; i++) wav[o + i] = s.charCodeAt(i); };
-  w(0, "RIFF"); v.setUint32(4, 36 + pcm.length, true); w(8, "WAVE"); w(12, "fmt ");
-  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-  w(36, "data"); v.setUint32(40, pcm.length, true); wav.set(pcm, 44);
-  return wav;
+/**
+ * Gemini TTS returns raw 24 kHz mono 16-bit PCM (base64). A WAV needs a 44-byte header; we add a 2-byte JUNK
+ * chunk so the header is 54 bytes (a multiple of 3) and can be base64-concatenated with the PCM untouched.
+ */
+export function wavHeaderB64(pcmBytes: number, rate = 24000): string {
+  const h = new Uint8Array(54);
+  const v = new DataView(h.buffer);
+  const w = (o: number, t: string) => { for (let i = 0; i < t.length; i++) h[o + i] = t.charCodeAt(i); };
+  w(0, "RIFF"); v.setUint32(4, 46 + pcmBytes, true); w(8, "WAVE");
+  w(12, "JUNK"); v.setUint32(16, 2, true);               // 2 bytes of padding payload at 20..21
+  w(22, "fmt "); v.setUint32(26, 16, true); v.setUint16(30, 1, true); v.setUint16(32, 1, true);
+  v.setUint32(34, rate, true); v.setUint32(38, rate * 2, true); v.setUint16(42, 2, true); v.setUint16(44, 16, true);
+  w(46, "data"); v.setUint32(50, pcmBytes, true);
+  return b64encode(h);
+}
+
+export function b64ByteLength(b64: string): number {
+  const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  return Math.floor((b64.length * 3) / 4) - pad;
 }
 
 export async function genTts(ctx: Ctx, model: string, text: string, voice: string)
-  : Promise<{ wav: Uint8Array; seconds: number; inTok: number; outTok: number }> {
+  : Promise<{ wavB64: string; seconds: number; inTok: number; outTok: number }> {
   const d = await call(ctx, `models/${model}:generateContent`, {
     contents: [{ parts: [{ text }] }],
     generationConfig: {
@@ -65,11 +88,13 @@ export async function genTts(ctx: Ctx, model: string, text: string, voice: strin
   const part = d?.candidates?.[0]?.content?.parts?.find((p: any) => p.inlineData?.data || p.inline_data?.data);
   const inl = part?.inlineData ?? part?.inline_data;
   if (!inl?.data) throw new HttpError(502, "Gemini returned no audio", { code: "empty" });
-  const pcm = b64decode(inl.data);
+  const pcmB64 = inl.data as string;
+  const n = b64ByteLength(pcmB64);
+  if (pcmB64.length % 4 !== 0) throw new HttpError(502, "Gemini returned malformed audio", { code: "bad_output" });
   const u = d.usageMetadata ?? {};
   return {
-    wav: pcmToWav(pcm), seconds: pcm.length / (24000 * 2),
-    inTok: u.promptTokenCount ?? 0, outTok: u.candidatesTokenCount ?? Math.ceil((pcm.length / 48000) * 25),
+    wavB64: wavHeaderB64(n) + pcmB64, seconds: n / (24000 * 2),
+    inTok: u.promptTokenCount ?? 0, outTok: u.candidatesTokenCount ?? Math.ceil((n / 48000) * 25),
   };
 }
 
@@ -92,7 +117,7 @@ export async function veoPoll(ctx: Ctx, opName: string): Promise<{ done: boolean
 }
 
 export async function downloadWithKey(ctx: Ctx, uri: string): Promise<Uint8Array> {
-  const res = await ctx.fetch(uri, { headers: { "x-goog-api-key": ctx.env.GEMINI_API_KEY } });
+  const res = await ctx.fetch(uri, { headers: { "x-goog-api-key": await key(ctx) } });
   if (!res.ok) throw new HttpError(502, `Video download failed ${res.status}`, { code: "provider_error" });
   return new Uint8Array(await res.arrayBuffer());
 }

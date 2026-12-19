@@ -39,7 +39,8 @@ CREATE INDEX IF NOT EXISTS ledger_key ON ledger(request_key);
 
 CREATE TABLE IF NOT EXISTS classes (
   id TEXT PRIMARY KEY, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
-  tier_lock INTEGER NOT NULL DEFAULT 4  -- teacher can cap the highest unlocked tier
+  tier_lock INTEGER NOT NULL DEFAULT 4, -- teacher can cap the highest unlocked tier
+  form INTEGER NOT NULL DEFAULT 0       -- Form 1-5 (0 = sees every novel)
 );
 CREATE TABLE IF NOT EXISTS students (
   id TEXT PRIMARY KEY, class_id TEXT NOT NULL, name TEXT NOT NULL,
@@ -59,7 +60,11 @@ CREATE TABLE IF NOT EXISTS view_log (
 
 CREATE TABLE IF NOT EXISTS novels (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, topic TEXT NOT NULL, level TEXT NOT NULL,
-  synopsis TEXT, drive_folder TEXT, bible TEXT, created INTEGER NOT NULL
+  synopsis TEXT, drive_folder TEXT, bible TEXT,
+  form INTEGER NOT NULL DEFAULT 0,             -- target class: Form 1-5 (0 = any)
+  class_minutes INTEGER NOT NULL DEFAULT 40,   -- length of the lesson this is used in
+  material_minutes INTEGER NOT NULL DEFAULT 15, -- how long one episode should take
+  created INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS episodes (
   id TEXT PRIMARY KEY, novel_id TEXT NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL,
@@ -86,3 +91,11 @@ CREATE TABLE IF NOT EXISTS responses (
   text TEXT NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS responses_once ON responses(episode_id, student_id, kind, key);
+
+-- Provider keys the teacher enters from the phone. Values are AES-GCM encrypted with a key derived from SESSION_SECRET.
+CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL, updated INTEGER NOT NULL);
+
+-- Reference material (a novel extract, notes, a poem...) the generator may draw on for a novel.
+CREATE TABLE IF NOT EXISTS refs (
+  id TEXT PRIMARY KEY, novel_id TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL, created INTEGER NOT NULL
+);

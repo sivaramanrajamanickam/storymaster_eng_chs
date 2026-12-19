@@ -1,5 +1,6 @@
 import { exec, many, one } from "./db.ts";
-import { downloadFile, ensureFolder, uploadFile } from "./drive.ts";
+import { downloadFile, ensureFolder, type FileData, uploadFile } from "./drive.ts";
+import { getSecret } from "./secrets.ts";
 import { downloadWithKey, genImage, genText, genTts, veoPoll, veoStart } from "./gemini.ts";
 import { type Ctx, guarded, models } from "./gateway.ts";
 import { estTokens } from "./pricing.ts";
@@ -35,12 +36,41 @@ export function mergeBible(old: Bible, upd: Partial<Bible> | undefined): Bible {
   return { characters: [...chars.values()].slice(-20), places, facts };
 }
 
+const CEFR: Record<number, string> = { 1: "A2", 2: "A2+", 3: "B1", 4: "B1+", 5: "B2" };
+export function levelLabel(form: number): string {
+  return form >= 1 && form <= 5 ? `Form ${form} (CEFR ${CEFR[form]})` : "mixed ability (CEFR A2-B1)";
+}
+
+/** Turn "how long should the material take" into concrete story size. */
+export function plan(materialMinutes: number) {
+  const m = Math.min(Math.max(Math.round(materialMinutes) || 15, 5), 60);
+  const words = Math.min(Math.max(m * 40, 200), 1400);
+  return {
+    words,
+    paragraphs: Math.min(Math.max(Math.ceil(words / 110), 4), 12),
+    panels: m <= 10 ? 4 : m <= 20 ? 6 : 8,
+    maxOut: Math.min(3000 + words * 5, 12000),
+  };
+}
+
+export const REF_CAP = 12000;
+export function referenceBlock(refs: { title: string; text: string }[]): string {
+  let left = REF_CAP; let out = "";
+  for (const r of refs) {
+    if (left <= 200) break;
+    const t = r.text.slice(0, Math.min(6000, left));
+    out += `--- ${r.title} ---\n${t}\n`;
+    left -= t.length;
+  }
+  return out;
+}
+
 export const STORY_SYSTEM =
   "You are a children's literature author and an English teacher in a Malaysian school. " +
   "You write chapter-by-chapter novels that teach the English curriculum. Keep content safe for school, kind, and age-appropriate. " +
   "You give a Mandarin (Simplified Chinese) reading guide for students who learn English through Chinese. Reply with JSON only.";
 
-export function storyPrompt(o: { topic: string; level: string; novelTitle: string; synopsis: string | null; n: number; previous: string | null; panels: number; bible?: Bible; chosenEnding?: string | null }): string {
+export function storyPrompt(o: { topic: string; level: string; novelTitle: string; synopsis: string | null; n: number; previous: string | null; panels: number; bible?: Bible; chosenEnding?: string | null; words?: number; paragraphs?: number; classMinutes?: number; materialMinutes?: number; references?: string }): string {
   const b = o.bible;
   const world = b && (b.characters.length || b.facts.length)
     ? `Story world so far (keep consistent): characters ${b.characters.map((c) => `${c.name} (${c.traits})`).join("; ")}; places ${b.places.join(", ")}; facts ${b.facts.join(" | ")}.\n`
@@ -48,10 +78,10 @@ export function storyPrompt(o: { topic: string; level: string; novelTitle: strin
   return `Write episode ${o.n} of the novel "${o.novelTitle}".
 Curriculum topic: ${o.topic}
 Student level: ${o.level}
-${o.synopsis ? `Novel synopsis: ${o.synopsis}\n` : ""}${o.previous ? `Previous episode summary: ${o.previous}\n` : "This is the first episode.\n"}${o.chosenEnding ? `The students voted for this ending to the previous episode, so continue from it: ${o.chosenEnding}\n` : ""}${world}
+${o.words ? `Length: about ${o.words} words of story in ${o.paragraphs ?? 6} paragraphs. The whole episode (reading, quiz and discussion) should take about ${o.materialMinutes} minutes inside a ${o.classMinutes}-minute lesson.\n` : ""}${o.references ? `Reference material provided by the teacher (take themes, vocabulary, characters or style from it; never copy long passages word for word):\n${o.references}\n` : ""}${o.synopsis ? `Novel synopsis: ${o.synopsis}\n` : ""}${o.previous ? `Previous episode summary: ${o.previous}\n` : "This is the first episode.\n"}${o.chosenEnding ? `The students voted for this ending to the previous episode, so continue from it: ${o.chosenEnding}\n` : ""}${world}
 Return JSON with exactly these keys:
 {"title": string, "summary": string (2 sentences, English),
- "paragraphs": [{"en": string, "zh": string}] (5-8 paragraphs of story at the student level; "zh" is a faithful Mandarin guide of that paragraph),
+ "paragraphs": [{"en": string, "zh": string}] (${o.paragraphs ?? 6} paragraphs of story at the student level; "zh" is a faithful Mandarin guide of that paragraph),
  "vocabulary": [{"word": string, "pinyin": string, "zh": string, "meaning": string}] (8 key words from the story with a simple English meaning),
  "quiz": [{"q": string, "options": [4 strings], "answer": number (0-3)}] (5 comprehension questions),
  "panels": [{"caption": string, "narration": string (1-2 spoken sentences), "zh_caption": string, "image_prompt": string}] (exactly ${o.panels} comic panels covering the story in order; image_prompt describes the scene in a consistent friendly cartoon style, no text in the image),
@@ -101,7 +131,7 @@ async function episodeFolder(ctx: Ctx, episodeId: string): Promise<string> {
   if (!nov) throw new HttpError(404, "Novel not found");
   let nf = nov.drive_folder;
   if (!nf) {
-    nf = await ensureFolder(ctx, `StoryMaster - ${nov.title}`, ctx.env.DRIVE_ROOT_FOLDER_ID);
+    nf = await ensureFolder(ctx, `StoryMaster - ${nov.title}`, (await getSecret(ctx, "DRIVE_ROOT_FOLDER_ID")) || undefined);
     await exec(ctx.db, "UPDATE novels SET drive_folder=? WHERE id=?", nf, ep.novel_id);
   }
   const ef = await ensureFolder(ctx, `Episode ${String(ep.n).padStart(2, "0")}`, nf);
@@ -109,7 +139,7 @@ async function episodeFolder(ctx: Ctx, episodeId: string): Promise<string> {
   return ef;
 }
 
-async function saveAsset(ctx: Ctx, episodeId: string, tier: number, kind: string, ord: number, name: string, mime: string, bytes: Uint8Array, txn: string): Promise<string> {
+async function saveAsset(ctx: Ctx, episodeId: string, tier: number, kind: string, ord: number, name: string, mime: string, bytes: FileData, txn: string): Promise<string> {
   const folder = await episodeFolder(ctx, episodeId);
   const fileId = await uploadFile(ctx, name, mime, bytes, folder);
   await exec(ctx.db,
@@ -119,10 +149,10 @@ async function saveAsset(ctx: Ctx, episodeId: string, tier: number, kind: string
   return fileId;
 }
 
-export async function generateStory(ctx: Ctx, episodeId: string, panels = 6) {
+export async function generateStory(ctx: Ctx, episodeId: string, panelsOverride?: number) {
   const ep = await one<{ id: string; novel_id: string; n: number }>(ctx.db, "SELECT id,novel_id,n FROM episodes WHERE id=?", episodeId);
   if (!ep) throw new HttpError(404, "Episode not found");
-  const nov = await one<{ title: string; topic: string; level: string; synopsis: string | null }>(ctx.db, "SELECT title,topic,level,synopsis FROM novels WHERE id=?", ep.novel_id);
+  const nov = await one<{ title: string; topic: string; level: string; synopsis: string | null; form: number; class_minutes: number; material_minutes: number }>(ctx.db, "SELECT title,topic,level,synopsis,form,class_minutes,material_minutes FROM novels WHERE id=?", ep.novel_id);
   if (!nov) throw new HttpError(404, "Novel not found");
   const prev = await one<{ story_json: string | null }>(ctx.db, "SELECT story_json FROM episodes WHERE novel_id=? AND n=?", ep.novel_id, ep.n - 1);
   let previous: string | null = null;
@@ -131,8 +161,15 @@ export async function generateStory(ctx: Ctx, episodeId: string, panels = 6) {
   let bible: Bible = EMPTY_BIBLE;
   try { if (novRow?.bible) bible = JSON.parse(novRow.bible) as Bible; } catch { /* start fresh */ }
   const chosenEnding = await topEnding(ctx, ep.novel_id, ep.n - 1);
-  const prompt = storyPrompt({ topic: nov.topic, level: nov.level, novelTitle: nov.title, synopsis: nov.synopsis, n: ep.n, previous, panels, bible, chosenEnding });
-  const MAX_OUT = 6000;
+  const pl = plan(nov.material_minutes);
+  const panels = panelsOverride ?? pl.panels;
+  const refs = await many<{ title: string; text: string }>(ctx.db, "SELECT title,text FROM refs WHERE novel_id=? ORDER BY created", ep.novel_id);
+  const level = nov.form >= 1 ? levelLabel(nov.form) : nov.level;
+  const prompt = storyPrompt({
+    topic: nov.topic, level, novelTitle: nov.title, synopsis: nov.synopsis, n: ep.n, previous, panels, bible, chosenEnding,
+    words: pl.words, paragraphs: pl.paragraphs, classMinutes: nov.class_minutes, materialMinutes: nov.material_minutes, references: referenceBlock(refs),
+  });
+  const MAX_OUT = pl.maxOut;
   const { text, txn, costMicro } = await guarded(ctx,
     { model: models(ctx.env).text, project: "story", requestKey: `story:${episodeId}`, estimate: { inTok: estTokens(STORY_SYSTEM + prompt), outTok: MAX_OUT } },
     async () => {
@@ -177,7 +214,7 @@ export async function generateComicPanel(ctx: Ctx, episodeId: string, ord: numbe
     { model: models(ctx.env).image, project: "comic", requestKey: `comic:${episodeId}:${ord}`, estimate: { items: 1 } },
     async () => ({ result: await genImage(ctx, models(ctx.env).image, prompt), usage: { items: 1 } }));
   const ext = g.result.mime.includes("jpeg") ? "jpg" : "png";
-  await saveAsset(ctx, episodeId, 2, "image", ord, `panel-${ord + 1}.${ext}`, g.result.mime, g.result.bytes, g.txn);
+  await saveAsset(ctx, episodeId, 2, "image", ord, `panel-${ord + 1}.${ext}`, g.result.mime, { b64: g.result.b64 }, g.txn);
   return { ord, txn: g.txn, cost_rm: g.costMicro / 1e6 };
 }
 
@@ -192,7 +229,7 @@ export async function generateVoicePanel(ctx: Ctx, episodeId: string, ord: numbe
       const r = await genTts(ctx, models(ctx.env).tts, text, voice);
       return { result: r, usage: { inTok: r.inTok, outTok: r.outTok } };
     });
-  await saveAsset(ctx, episodeId, 3, "audio", ord, `panel-${ord + 1}.wav`, "audio/wav", g.result.wav, g.txn);
+  await saveAsset(ctx, episodeId, 3, "audio", ord, `panel-${ord + 1}.wav`, "audio/wav", { b64: g.result.wavB64 }, g.txn);
   return { ord, txn: g.txn, seconds: g.result.seconds, cost_rm: g.costMicro / 1e6 };
 }
 

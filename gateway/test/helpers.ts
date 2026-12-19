@@ -21,7 +21,7 @@ export const env: Env = {
   GEMINI_API_KEY: "gk", GOOGLE_CLIENT_ID: "cid", GOOGLE_CLIENT_SECRET: "cs", GOOGLE_REFRESH_TOKEN: "rt",
 };
 
-export interface FakeNet { calls: string[]; bodies: string[]; fetch: typeof fetch; drive: Map<string, { mime: string; bytes: Uint8Array }>; failGemini: boolean }
+export interface FakeNet { calls: string[]; bodies: string[]; keys: string[]; fetch: typeof fetch; drive: Map<string, { mime: string; bytes: Uint8Array }>; failGemini: boolean; deviceApproved?: boolean }
 
 const STORY = {
   title: "The Lost Kite", summary: "Mei finds a kite. She learns to share.",
@@ -39,15 +39,23 @@ const STORY = {
 };
 
 export function fakeNet(): FakeNet {
-  const net: FakeNet = { calls: [], bodies: [], drive: new Map(), failGemini: false, fetch: undefined as unknown as typeof fetch };
+  const net: FakeNet = { calls: [], bodies: [], keys: [], drive: new Map(), failGemini: false, fetch: undefined as unknown as typeof fetch };
   let n = 0;
   net.fetch = (async (input: any, init?: any) => {
     const url = String(input);
     net.calls.push(url);
     if (url.includes(":generateContent") && !url.includes("-image:") && !url.includes("-tts:")) net.bodies.push(String(init?.body ?? ""));
     const J = (d: unknown, status = 200) => new Response(JSON.stringify(d), { status, headers: { "content-type": "application/json" } });
-    if (url.startsWith("https://oauth2.googleapis.com/token")) return J({ access_token: "at", expires_in: 3600 });
+    if (url.startsWith("https://oauth2.googleapis.com/device/code")) return J({ device_code: "dev123", user_code: "ABCD-EFGH", verification_url: "https://www.google.com/device", interval: 5 });
+    if (url.startsWith("https://oauth2.googleapis.com/token")) {
+      const b = String(init?.body ?? "");
+      if (b.includes("device_code")) return net.deviceApproved ? J({ access_token: "at", refresh_token: "refresh-from-device" }) : J({ error: "authorization_pending" }, 428);
+      return J({ access_token: "at", expires_in: 3600 });
+    }
     if (url.includes("generativelanguage.googleapis.com")) {
+      const k = String((init?.headers ?? {})["x-goog-api-key"] ?? "");
+      net.keys.push(k);
+      if (url.includes("/models?pageSize")) return k === "bad-key" ? J({ error: "API key not valid" }, 400) : J({ models: [] });
       if (net.failGemini) return J({ error: "boom" }, 500);
       if (url.includes("-image:")) return J({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: btoa("PNGDATA") } }] } }] });
       if (url.includes("-tts:")) return J({ candidates: [{ content: { parts: [{ inlineData: { data: btoa("x".repeat(48000)) } }] } }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 25 } });
@@ -63,7 +71,9 @@ export function fakeNet(): FakeNet {
       const txt = new TextDecoder("latin1").decode(buf);
       const first = txt.indexOf("\r\n\r\n") + 4, second = txt.indexOf("\r\n\r\n", first) + 4;
       const last = txt.lastIndexOf("\r\n--");
-      net.drive.set(id, { mime: "x", bytes: buf.slice(second, last) });
+      let media = buf.slice(second, last);
+      if (txt.slice(0, second).includes("Content-Transfer-Encoding: base64")) media = new Uint8Array(Buffer.from(new TextDecoder().decode(media), "base64"));
+      net.drive.set(id, { mime: "x", bytes: media });
       return J({ id });
     }
     if (url.startsWith("https://www.googleapis.com/drive/v3/files?")) return J({ id: "folder" + ++n });
