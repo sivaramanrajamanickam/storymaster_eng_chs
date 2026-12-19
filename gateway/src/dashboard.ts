@@ -29,7 +29,9 @@ small{color:var(--mut)}#msg{position:fixed;bottom:10px;left:10px;right:10px;back
 <div class="card"><h2>Spending rules</h2><div class="row" id="rules"></div><br><button onclick="saveSettings()">Save rules</button>
 <p><small>Prices below are placeholders until you check them on the provider's pricing page and tick "verified".</small></p><div id="prices"></div></div>
 <div class="card"><h2>Novels &amp; episodes</h2>
-<div class="row"><input id="nt" placeholder="Novel title"><input id="ntopic" placeholder="Curriculum topic" size="30"><input id="nl" placeholder="Level" value="Form 1 (CEFR A2)"><button onclick="newNovel()">Add novel</button></div>
+<div class="row"><input id="nt" placeholder="Novel title"><input id="ntopic" placeholder="Curriculum topic" size="30"><select id="nf"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select> Form
+<input id="nc" type="number" value="40" style="width:70px" title="Class minutes"> class min
+<input id="nm" type="number" value="15" style="width:70px" title="Material minutes"> material min<button onclick="newNovel()">Add novel</button></div>
 <div id="novels"></div></div>
 <div class="card"><h2>Classes</h2><div class="row"><input id="cn" placeholder="Class name"><button onclick="newClass()">Create class</button></div><div id="classes"></div></div>
 <div class="card"><h2>Recent AI requests</h2><div id="ledger"></div></div>
@@ -72,7 +74,7 @@ async function novels(){const d=await api('/v1/novels');const cnt={};d.assets.fo
  '<button '+(e.has_story?'':'disabled ')+'onclick="genAll(\''+e.id+'\',\'comic\')">2 Comic ('+im+')</button>'+
  '<button '+(e.has_story?'':'disabled ')+'onclick="genAll(\''+e.id+'\',\'voice\')">3 Voice ('+au+')</button>'+
  '<button class="alt" '+(e.has_story?'':'disabled ')+'onclick="approve(\''+e.id+'\','+(e.status!=='approved')+')">'+(e.status==='approved'?'Hide':'Approve')+'</button></div>'}).join('')).join('')||'<p><small>No novels yet.</small></p>'}
-async function newNovel(){try{await api('/v1/novels','POST',{title:$('nt').value,topic:$('ntopic').value,level:$('nl').value});refresh()}catch(e){note(e.message)}}
+async function newNovel(){try{await api('/v1/novels','POST',{title:$('nt').value,topic:$('ntopic').value,form:Number($('nf').value),class_minutes:Number($('nc').value),material_minutes:Number($('nm').value)});refresh()}catch(e){note(e.message)}}
 async function newEp(id){try{await api('/v1/novels/'+id+'/episodes','POST',{});refresh()}catch(e){note(e.message)}}
 async function gen(id,what){note('Generating '+what+'… this can take a minute');try{const r=await api('/v1/episodes/'+id+'/'+what,'POST',{});note('Done · cost RM'+r.cost_rm.toFixed(3));refresh()}catch(e){note(e.message)}}
 async function genAll(id,what){try{const d=await api('/v1/episodes/'+id);const n=d.story.panels.length;
